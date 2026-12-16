@@ -1,0 +1,211 @@
+"""Automated verification suite for Stage 1 2-camera 3D pose tracking."""
+
+from __future__ import annotations
+
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from tracker_stage1.calibration import (
+    ROTATION_MODES,
+    load_calibration,
+    rotate_image,
+    rotate_points,
+    triangulate_keypoints,
+    unrotate_points,
+)
+from tracker_stage1.capture import SyncBuffer, TimestampedFrame
+from tracker_stage1.pose_estimator import GPU_EXECUTION_PROVIDERS, Halpe26PoseEstimator
+
+WORKSPACE_DIR = Path(__file__).resolve().parent
+CALIBRATION_FILE = WORKSPACE_DIR / "calibration.toml"
+
+
+class TestStage1Tracker(unittest.TestCase):
+    def test_1_calibration_loader(self) -> None:
+        cameras = load_calibration(CALIBRATION_FILE)
+        self.assertEqual(len(cameras), 2)
+
+        cam_a, cam_b = cameras[0], cameras[1]
+        self.assertEqual(cam_a.name, "111f")
+        self.assertEqual(cam_a.index, 0)
+        self.assertEqual((cam_a.width, cam_a.height), (640, 480))
+
+        self.assertEqual(cam_b.name, "0002")
+        self.assertEqual(cam_b.index, 2)
+        self.assertEqual((cam_b.width, cam_b.height), (1280, 720))
+
+        separation_mm = float(np.linalg.norm(cam_a.world_position - cam_b.world_position))
+        self.assertAlmostEqual(separation_mm, 1422.3, delta=2.0)
+
+    def test_2_rotation_round_trip(self) -> None:
+        raw_w, raw_h = 640, 480
+        markers_raw = np.array(
+            [
+                [17.0, 23.0],
+                [319.0, 239.0],
+                [610.0, 412.0],
+                [42.0, 455.0],
+            ],
+            dtype=np.float64,
+        )
+
+        # Paint single-pixel markers on a synthetic 640x480 image and verify cv2.rotate matches math.
+        img = np.zeros((raw_h, raw_w, 3), dtype=np.uint8)
+        for idx, (x, y) in enumerate(markers_raw.astype(int), start=1):
+            img[y, x] = (50 * idx, 255, 100)
+
+        for mode in ROTATION_MODES:
+            rot_img = rotate_image(img, mode)
+            expected_rot = rotate_points(markers_raw, raw_w, raw_h, mode)
+
+            # Locate each colored marker in the actual rotated image.
+            found_rot = np.zeros_like(expected_rot)
+            for idx in range(markers_raw.shape[0]):
+                target_bgr = np.array([50 * (idx + 1), 255, 100], dtype=np.uint8)
+                ys, xs = np.where(np.all(rot_img == target_bgr, axis=2))
+                self.assertEqual(xs.size, 1, f"Marker {idx} missing after rotation {mode}")
+                found_rot[idx] = [float(xs[0]), float(ys[0])]
+
+            self.assertLess(float(np.max(np.abs(found_rot - expected_rot))), 1e-6)
+
+            recovered_raw = unrotate_points(found_rot, raw_w, raw_h, mode)
+            err = float(np.max(np.abs(recovered_raw - markers_raw)))
+            self.assertLess(err, 1e-6, f"Round-trip error too large for mode={mode}: {err}")
+
+            # Also verify sub-pixel float round-trip.
+            sub_pts = markers_raw + np.array([[0.37, 0.81]], dtype=np.float64)
+            sub_rec = unrotate_points(rotate_points(sub_pts, raw_w, raw_h, mode), raw_w, raw_h, mode)
+            self.assertLess(float(np.max(np.abs(sub_rec - sub_pts))), 1e-6)
+
+    def test_3_dlt_triangulation_round_trip(self) -> None:
+        cam_a, cam_b = load_calibration(CALIBRATION_FILE)[:2]
+
+        # Build 26 realistic synthetic 3D keypoints in front of both cameras (in mm).
+        rng = np.random.default_rng(42)
+        base = np.array([450.0, 50.0, 2200.0], dtype=np.float64)
+        offsets = rng.uniform([-350.0, -750.0, -250.0], [350.0, 750.0, 250.0], size=(26, 3))
+        pts_3d_gt = base + offsets
+
+        proj_a, _ = cv2.projectPoints(
+            pts_3d_gt.reshape(-1, 1, 3), cam_a.rvec, cam_a.tvec, cam_a.K, cam_a.dist
+        )
+        proj_b, _ = cv2.projectPoints(
+            pts_3d_gt.reshape(-1, 1, 3), cam_b.rvec, cam_b.tvec, cam_b.K, cam_b.dist
+        )
+        kpts_a = proj_a.reshape(26, 2)
+        kpts_b = proj_b.reshape(26, 2)
+        scores = np.ones(26, dtype=np.float32)
+
+        res = triangulate_keypoints(
+            kpts_a,
+            scores,
+            kpts_b,
+            scores,
+            cam_a,
+            cam_b,
+            min_score=0.35,
+            max_reproj_px=12.0,
+        )
+        self.assertTrue(bool(np.all(res.valid)))
+        max_3d_err = float(np.max(np.linalg.norm(res.points_3d - pts_3d_gt, axis=1)))
+        max_rep_err = float(np.max(res.reproj_err_px))
+        self.assertLess(max_3d_err, 1e-3, f"3D DLT error {max_3d_err} mm >= 1e-3 mm")
+        self.assertLess(max_rep_err, 1e-4, f"Reproj error {max_rep_err} px >= 1e-4 px")
+
+        # Verify outlier rejection (epipolar/vertical perturbation -> reproj > max_reproj_px)
+        # and behind-camera rejection.
+        kpts_b_corrupt = kpts_b.copy()
+        kpts_b_corrupt[0, 1] += 50.0
+        behind_pt = np.array([[[0.0, 0.0, -500.0]]], dtype=np.float64)
+        pa_beh, _ = cv2.projectPoints(behind_pt, cam_a.rvec, cam_a.tvec, cam_a.K, cam_a.dist)
+        pb_beh, _ = cv2.projectPoints(behind_pt, cam_b.rvec, cam_b.tvec, cam_b.K, cam_b.dist)
+        kpts_a_test = kpts_a.copy()
+        kpts_a_test[1] = pa_beh.reshape(2)
+        kpts_b_corrupt[1] = pb_beh.reshape(2)
+
+        res_reject = triangulate_keypoints(
+            kpts_a_test,
+            scores,
+            kpts_b_corrupt,
+            scores,
+            cam_a,
+            cam_b,
+            min_score=0.35,
+            max_reproj_px=12.0,
+        )
+        self.assertFalse(bool(res_reject.valid[0]), "Outlier >12px should be rejected")
+        self.assertFalse(bool(res_reject.valid[1]), "Behind-camera point (Z<=0) should be rejected")
+        self.assertTrue(bool(np.all(res_reject.valid[2:])))
+
+    def test_4_sync_buffer_offset_and_dedup(self) -> None:
+        buf = SyncBuffer(maxlen=45)
+        dummy_img = np.zeros((4, 4, 3), dtype=np.uint8)
+
+        # Populate 30 Hz Cam A frames from t=0.0 to t=1.0s.
+        for i in range(31):
+            t_a = i / 30.0
+            buf.push_a(TimestampedFrame(frame_id=i + 1, ts=t_a, image=dummy_img))
+
+        # Cam B lags by 79 ms, so a Cam B frame at 0.500 + 0.079 should match Cam A near 0.500s (id=16, t=0.500).
+        frame_b1 = TimestampedFrame(frame_id=100, ts=0.579, image=dummy_img)
+        pair1 = buf.match(frame_b1, delay_ms=79.0, max_sync_err_ms=40.0)
+        self.assertIsNotNone(pair1)
+        assert pair1 is not None
+        self.assertEqual(pair1.frame_a.frame_id, 16)
+        self.assertAlmostEqual(pair1.frame_a.ts, 0.500, places=6)
+        self.assertLess(abs(pair1.sync_err_ms), 1.0)
+
+        # Duplicate Cam B frame ID must be skipped.
+        self.assertIsNone(buf.match(frame_b1, delay_ms=79.0, max_sync_err_ms=40.0))
+
+        # Next 60 Hz Cam B frame (+16.6 ms) should still match the same Cam A frame_id=16 (allowing cache hit).
+        frame_b2 = TimestampedFrame(frame_id=101, ts=0.579 + 0.014, image=dummy_img)
+        pair2 = buf.match(frame_b2, delay_ms=79.0, max_sync_err_ms=40.0)
+        self.assertIsNotNone(pair2)
+        assert pair2 is not None
+        self.assertEqual(pair2.frame_a.frame_id, pair1.frame_a.frame_id)
+
+        # Out-of-window Cam B frame (> 40 ms away from any Cam A frame) must be rejected.
+        frame_b_late = TimestampedFrame(frame_id=102, ts=2.500, image=dummy_img)
+        self.assertIsNone(buf.match(frame_b_late, delay_ms=79.0, max_sync_err_ms=40.0))
+
+    def test_5_gpu_pose_inference_smoke(self) -> None:
+        estimator = Halpe26PoseEstimator(mode="balanced", det_interval=1, allow_cpu=False)
+        providers = estimator.active_providers
+        self.assertTrue(
+            any(p in GPU_EXECUTION_PROVIDERS for p in providers["detector"]),
+            f"Detector not on GPU: {providers['detector']}",
+        )
+        self.assertTrue(
+            any(p in GPU_EXECUTION_PROVIDERS for p in providers["pose"]),
+            f"Pose model not on GPU: {providers['pose']}",
+        )
+
+        dummy_640x480 = np.zeros((480, 640, 3), dtype=np.uint8)
+        # Warmup both detector and pose model on GPU (cuDNN autotune / kernel init).
+        for _ in range(3):
+            _ = estimator.infer(dummy_640x480, camera_key="smoke_warmup")
+            _ = estimator._model.pose_model(dummy_640x480, bboxes=[[160, 40, 480, 440]])
+
+        # Measure steady-state single-frame GPU inference latency (detector + pose model on dummy 640x480).
+        t0 = time.perf_counter()
+        _ = estimator.infer(dummy_640x480, camera_key="smoke_eval")
+        kpts, scores = estimator._model.pose_model(dummy_640x480, bboxes=[[160, 40, 480, 440]])
+        gpu_single_frame_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertEqual(tuple(kpts.shape), (1, 26, 2))
+        self.assertEqual(tuple(scores.shape), (1, 26))
+        print(
+            f"\n[GPU SMOKE] provider={estimator.primary_gpu_provider} | "
+            f"det={providers['detector']} | pose={providers['pose']} | "
+            f"dummy_640x480_ms={gpu_single_frame_ms:.2f} ms"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "M_cv_to_unity": [
+    [
+      -0.9973938695959683,
+      -0.028779918222165114,
+      0.06616029927007568
+    ],
+    [
+      0.027182192492904187,
+      -0.9993197267074604,
+      -0.024924129365036737
+    ],
+    [
+      -0.06683260659034025,
+      0.023060791843557155,
+      -0.9974976704613846
+    ]
+  ],
+  "origin_cv_mm": [
+    -119.45986449614102,
+    791.8724971986942,
+    2701.86360978567
+  ],
+  "scale_factor": 1.0,
+  "sole_offset_mm": 20.0,
+  "bone_lengths_m": {
+    "left_femur": 0.3724491207266248,
+    "right_femur": 0.36780726224091637,
+    "left_tibia": 0.3209615939205087,
+    "right_tibia": 0.3266302011752642,
+    "hip_width": 0.21565953622407136,
+    "shoulder_width": 0.33202105359485223,
+    "left_upper_arm": 0.26133552615419026,
+    "right_upper_arm": 0.25564707852391133,
+    "left_forearm": 0.2545028749922045,
+    "right_forearm": 0.25397826561293146,
+    "torso_height": 0.5667196237617245
+  },
+  "bind_rotations": {},
+  "calibration_meta": {
+    "solver_method": "opencv_fix_intrinsic",
+    "reprojection_error_px": 0.5991048938967029,
+    "reprojection_error_cam_a_px": 0.39133996813010963,
+    "reprojection_error_cam_b_px": 0.38468371859945255,
+    "n_pairs_used": 20,
+    "n_pairs_rejected": 0,
+    "separation_mm": 1458.6619063264664,
+    "convergence_deg": 39.88303029819695,
+    "calibrated_at_utc": "2026-12-16T01:44:44.739814+00:00",
+    "board": {
+      "squares_x": 5,
+      "squares_y": 3,
+      "square_length_mm": 55.0,
+      "marker_length_mm": 44.0,
+      "aruco_dictionary_enum": 2,
+      "legacy_pattern": false
+    }
+  },
+  "created_at_utc": "2026-12-16T02:36:00.748114+00:00"
+}

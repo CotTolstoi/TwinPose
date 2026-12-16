@@ -1,0 +1,42 @@
+[111f]
+name = "111f"
+id = "111f"
+index = 0
+size = [ 640, 480,]
+matrix = [ [ 850.39, 0.0, 319.5,], [ 0.0, 850.39, 239.5,], [ 0.0, 0.0, 1.0,],]
+distortions = [ -0.0385, 0.0, 0.0, 0.0, 0.0,]
+rotation = [ 0.0, 0.0, 0.0,]
+translation = [ 0.0, 0.0, 0.0,]
+world_orientation = [ [ 1.0, 0.0, 0.0,], [ 0.0, 1.0, 0.0,], [ 0.0, 0.0, 1.0,],]
+world_position = [ 0.0, 0.0, 0.0,]
+
+[0002]
+name = "0002"
+id = "0002"
+index = 2
+size = [ 1280, 720,]
+matrix = [ [ 1033.8289475382403, 0.0, 639.5,], [ 0.0, 1033.8289475382403, 359.5,], [ 0.0, 0.0, 1.0,],]
+distortions = [ 0.0599754811225318, 0.0, 0.0, 0.0, 0.0,]
+rotation = [ 0.1378224987843083, -0.7010419141975446, -0.15452036053811724,]
+translation = [ 1377.3837577356928, 164.68480433265435, 471.3480660023096,]
+world_orientation = [ [ 0.7536027800382502, -0.18731902490923996, 0.6300749422296306,], [ 0.09492600506657134, 0.9795018540023207, 0.17766589872037275,], [ -0.6504397769822523, -0.07407901803525757, 0.7559367669363688,],]
+world_position = [ -1304.1362375006413, -375.80108649168574, 551.7955396753762,]
+
+[metadata]
+solver_method = "opencv_fix_intrinsic"
+reprojection_error_px = 0.5580460401093128
+reprojection_error_cam_a_px = 0.20861717746738473
+reprojection_error_cam_b_px = 0.24992507733985314
+n_pairs_used = 20
+n_pairs_rejected = 0
+separation_mm = 1465.085697212385
+convergence_deg = 40.892710151816864
+calibrated_at_utc = "2026-12-11T23:26:13.122802+00:00"
+
+[metadata.board]
+squares_x = 5
+squares_y = 3
+square_length_mm = 55.0
+marker_length_mm = 44.0
+aruco_dictionary_enum = 2
+legacy_pattern = false

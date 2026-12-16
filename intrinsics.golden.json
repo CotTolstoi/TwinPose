@@ -1,0 +1,100 @@
+{
+  "111f": {
+    "size": [
+      640,
+      480
+    ],
+    "matrix": [
+      [
+        850.39,
+        0.0,
+        319.5
+      ],
+      [
+        0.0,
+        850.39,
+        239.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortions": [
+      -0.0385,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "reproj_err_px": 0.3043341884039831,
+    "fx": 708.6496163520434,
+    "fy": 708.6496163520434,
+    "cx": 319.5,
+    "cy": 239.5,
+    "dfov_deg": 58.88544482188116,
+    "max_undistort_shift_px": 1.9474423401468084,
+    "n_samples": 25,
+    "flags": {
+      "use_intrinsic_guess": true,
+      "fix_principal_point": true,
+      "fix_aspect": true,
+      "zero_tangent": true,
+      "fix_k2": true,
+      "fix_k3": true
+    },
+    "calibrated_at_utc": "2026-12-11T22:56:58.063408+00:00",
+    "index": 0,
+    "name": "111f"
+  },
+  "0002": {
+    "size": [
+      1280,
+      720
+    ],
+    "matrix": [
+      [
+        1033.8289475382403,
+        0.0,
+        639.5
+      ],
+      [
+        0.0,
+        1033.8289475382403,
+        359.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortions": [
+      0.0599754811225318,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "reproj_err_px": 0.44799354083467613,
+    "fx": 1033.8289475382403,
+    "fy": 1033.8289475382403,
+    "cx": 639.5,
+    "cy": 359.5,
+    "dfov_deg": 70.77041784515029,
+    "max_undistort_shift_px": 20.361951199269825,
+    "n_samples": 25,
+    "flags": {
+      "use_intrinsic_guess": true,
+      "fix_principal_point": true,
+      "fix_aspect": true,
+      "zero_tangent": true,
+      "fix_k2": true,
+      "fix_k3": true
+    },
+    "calibrated_at_utc": "2026-12-11T22:58:15.786295+00:00",
+    "index": 2,
+    "name": "0002"
+  }
+}

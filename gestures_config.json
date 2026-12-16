@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "global_cooldown_s": 1.0,
+  "max_grace_frames": 1,
+  "default_pulse_ms": 80.0,
+  "gestures": [
+    {
+      "name": "both_hands_above_head",
+      "enabled": true,
+      "hold_s": 0.9,
+      "cooldown_s": 2.5,
+      "max_speed_mps": 0.22,
+      "action_type": "local",
+      "action": "head_pulse",
+      "pulse_ms": 0.0,
+      "params": {
+        "min_height_above_head_m": 0.15,
+        "min_sep_m": 0.10,
+        "max_sep_m": 0.85
+      }
+    },
+    {
+      "name": "crossed_wrists_chest",
+      "enabled": true,
+      "hold_s": 0.9,
+      "cooldown_s": 2.5,
+      "max_speed_mps": 0.22,
+      "action_type": "local",
+      "action": "toggle_osc_pause",
+      "pulse_ms": 0.0,
+      "params": {
+        "max_wrist_dist_m": 0.18,
+        "min_cross_proj_m": -0.04
+      }
+    },
+    {
+      "name": "right_hand_to_ear",
+      "enabled": true,
+      "hold_s": 0.75,
+      "cooldown_s": 2.0,
+      "max_speed_mps": 0.22,
+      "action_type": "osc_input",
+      "action": "/input/Voice",
+      "pulse_ms": 80.0,
+      "params": {
+        "max_dist_m": 0.22
+      }
+    },
+    {
+      "name": "left_hand_to_ear",
+      "enabled": true,
+      "hold_s": 0.75,
+      "cooldown_s": 2.0,
+      "max_speed_mps": 0.22,
+      "action_type": "osc_input",
+      "action": "/input/QuickMenuToggleLeft",
+      "pulse_ms": 80.0,
+      "params": {
+        "max_dist_m": 0.22
+      }
+    },
+    {
+      "name": "both_hands_on_hips",
+      "enabled": false,
+      "hold_s": 1.0,
+      "cooldown_s": 3.0,
+      "max_speed_mps": 0.22,
+      "action_type": "osc_input",
+      "action": "/input/ToggleSitStand",
+      "pulse_ms": 80.0,
+      "params": {
+        "max_wrist_hip_dist_m": 0.20,
+        "min_elbow_flare_m": 0.18
+      }
+    }
+  ]
+}

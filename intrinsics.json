@@ -1,0 +1,102 @@
+{
+  "111f": {
+    "size": [
+      1280,
+      720
+    ],
+    "matrix": [
+      [
+        985.3599979534591,
+        0.0,
+        639.5
+      ],
+      [
+        0.0,
+        985.3599979534591,
+        359.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortions": [
+      0.006149383585324517,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "reproj_err_px": 0.3676830921070267,
+    "fx": 985.3599979534591,
+    "fy": 985.3599979534591,
+    "cx": 639.5,
+    "cy": 359.5,
+    "dfov_deg": 73.38786439205718,
+    "max_undistort_shift_px": 2.4754498776677356,
+    "n_samples": 25,
+    "flags": {
+      "use_intrinsic_guess": true,
+      "fix_principal_point": true,
+      "fix_aspect": true,
+      "zero_tangent": true,
+      "fix_k2": true,
+      "fix_k3": true
+    },
+    "calibrated_at_utc": "2026-12-15T21:09:38.931637+00:00",
+    "index": 0,
+    "source": "http://127.0.0.1:8081/video",
+    "name": "111f"
+  },
+  "0002": {
+    "size": [
+      1280,
+      720
+    ],
+    "matrix": [
+      [
+        906.6658874423949,
+        0.0,
+        639.5
+      ],
+      [
+        0.0,
+        906.6658874423949,
+        359.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortions": [
+      0.023245045718997596,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "reproj_err_px": 0.6098188288406762,
+    "fx": 906.6658874423949,
+    "fy": 906.6658874423949,
+    "cx": 639.5,
+    "cy": 359.5,
+    "dfov_deg": 78.00754362841614,
+    "max_undistort_shift_px": 10.684099764508323,
+    "n_samples": 25,
+    "flags": {
+      "use_intrinsic_guess": true,
+      "fix_principal_point": true,
+      "fix_aspect": true,
+      "zero_tangent": true,
+      "fix_k2": true,
+      "fix_k3": true
+    },
+    "calibrated_at_utc": "2026-12-15T21:30:20.793758+00:00",
+    "index": 1,
+    "source": "http://127.0.0.1:8082/video",
+    "name": "0002"
+  }
+}
