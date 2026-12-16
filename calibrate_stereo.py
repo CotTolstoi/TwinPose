@@ -20,6 +20,7 @@ from tracker_stage1.calibration import (
     is_stream_url,
     load_calibration,
     parse_camera_source,
+    validate_intrinsics_sanity,
 )
 from tracker_stage1.capture import CameraStream, LatestFrameCapture, SyncBuffer
 
@@ -675,6 +676,8 @@ def run_mono(args: argparse.Namespace) -> int:
             f"[mono] WARNING: Fitted |k1|={abs(d[0]):.4f} exceeds 0.35 (k1={d[0]:.5f}); "
             f"check corner spread and pose diversity."
         )
+    for w in validate_intrinsics_sanity(res["matrix"], res["size"], cam_label=f"cam_{args.cam} ({cam_name})"):
+        print(f"[mono] WARNING [{w['code']}]: {w['message']}")
     return 0
 
 
@@ -947,6 +950,13 @@ def run_stereo(args: argparse.Namespace) -> int:
     print(f"  convergence_angle     = {conv_deg:.2f} deg")
     print(f"  Cam A (111f): fx={cam_a_loaded.K[0, 0]:.2f}, k1={cam_a_loaded.dist[0]:.5f}")
     print(f"  Cam B (0002): fx={cam_b_loaded.K[0, 0]:.2f}, k1={cam_b_loaded.dist[0]:.5f}")
+    for cam_loaded, cam_label in ((cam_a_loaded, "cam_a (111f)"), (cam_b_loaded, "cam_b (0002)")):
+        for w in validate_intrinsics_sanity(
+            cam_loaded.K,
+            (cam_loaded.width, cam_loaded.height),
+            cam_label=cam_label,
+        ):
+            print(f"[stereo] WARNING [{w['code']}]: {w['message']}")
     return 0
 
 

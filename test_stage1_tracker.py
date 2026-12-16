@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -27,20 +28,65 @@ CALIBRATION_FILE = WORKSPACE_DIR / "calibration.toml"
 
 class TestStage1Tracker(unittest.TestCase):
     def test_1_calibration_loader(self) -> None:
-        cameras = load_calibration(CALIBRATION_FILE)
-        self.assertEqual(len(cameras), 2)
+        toml_text = """[111f]
+name = "111f"
+id = "111f"
+index = 0
+size = [ 640, 480,]
+matrix = [ [ 554.25, 0.0, 319.5,], [ 0.0, 554.25, 239.5,], [ 0.0, 0.0, 1.0,],]
+distortions = [ 0.01, -0.02, 0.0, 0.0, 0.0,]
+rotation = [ 0.0, 0.0, 0.0,]
+translation = [ 0.0, 0.0, 0.0,]
 
+[0002]
+name = "0002"
+id = "0002"
+index = 2
+size = [ 1280, 720,]
+matrix = [ [ 910.0, 0.0, 639.5,], [ 0.0, 910.0, 359.5,], [ 0.0, 0.0, 1.0,],]
+distortions = [ 0.02, 0.0, 0.0, 0.0, 0.0,]
+rotation = [ 0.0, -0.5, 0.0,]
+translation = [ 1200.0, 100.0, 760.0,]
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fixture_path = Path(tmpdir) / "calibration.toml"
+            fixture_path.write_text(toml_text, encoding="utf-8")
+            cameras = load_calibration(fixture_path)
+
+        self.assertEqual(len(cameras), 2)
         cam_a, cam_b = cameras[0], cameras[1]
         self.assertEqual(cam_a.name, "111f")
         self.assertEqual(cam_a.index, 0)
         self.assertEqual((cam_a.width, cam_a.height), (640, 480))
+        self.assertAlmostEqual(float(cam_a.K[0, 0]), 554.25, places=4)
+        self.assertTrue(np.allclose(cam_a.world_position, np.zeros(3), atol=1e-6))
 
         self.assertEqual(cam_b.name, "0002")
         self.assertEqual(cam_b.index, 2)
         self.assertEqual((cam_b.width, cam_b.height), (1280, 720))
+        self.assertAlmostEqual(float(cam_b.K[0, 0]), 910.0, places=4)
 
+        expected_sep_mm = float(np.linalg.norm([1200.0, 100.0, 760.0]))
         separation_mm = float(np.linalg.norm(cam_a.world_position - cam_b.world_position))
-        self.assertAlmostEqual(separation_mm, 1422.3, delta=2.0)
+        self.assertAlmostEqual(separation_mm, expected_sep_mm, delta=1e-4)
+
+        if CALIBRATION_FILE.is_file():
+            live_cams = load_calibration(CALIBRATION_FILE)
+            self.assertGreaterEqual(len(live_cams), 2)
+            for cam in live_cams:
+                self.assertGreater(cam.width, 0)
+                self.assertGreater(cam.height, 0)
+                self.assertEqual(cam.K.shape, (3, 3))
+                self.assertEqual(cam.R.shape, (3, 3))
+                self.assertGreater(float(cam.K[0, 0]), 0.0)
+                self.assertGreater(float(cam.K[1, 1]), 0.0)
+                self.assertTrue(bool(np.all(np.isfinite(cam.K))))
+                self.assertTrue(bool(np.all(np.isfinite(cam.dist))))
+                self.assertTrue(bool(np.all(np.isfinite(cam.R))))
+                self.assertTrue(bool(np.all(np.isfinite(cam.tvec))))
+                self.assertTrue(bool(np.all(np.isfinite(cam.world_position))))
+            live_sep = float(np.linalg.norm(live_cams[0].world_position - live_cams[1].world_position))
+            self.assertGreater(live_sep, 0.0)
 
     def test_2_rotation_round_trip(self) -> None:
         raw_w, raw_h = 640, 480

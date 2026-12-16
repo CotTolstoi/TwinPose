@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from tracker_stage1.calibration import backup_file
+from tracker_stage1.calibration import CameraCalibration, backup_file
 
 from .math_unity import normalize
 
@@ -133,6 +134,38 @@ class WorldAlignment:
             ),
             warning_msg,
         )
+
+
+def validate_alignment_sanity(
+    alignment: WorldAlignment,
+    cameras: Sequence[CameraCalibration],
+) -> list[dict[str, Any]]:
+    """Validate camera positions in aligned Unity world coordinates (e.g. under-floor check)."""
+    warnings: list[dict[str, Any]] = []
+    for idx, cam in enumerate(cameras):
+        R = np.asarray(cam.R, dtype=np.float64).reshape(3, 3)
+        tvec = np.asarray(cam.tvec, dtype=np.float64).reshape(3, 1)
+        # calibration.py convention: X_cam = R @ X_world + tvec (mm) -> optical center = -R.T @ tvec.
+        cam_cv_mm = (-R.T @ tvec).reshape(3)
+        cam_unity_m = alignment.cv_to_unity(cam_cv_mm).reshape(3)
+        cam_y = float(cam_unity_m[1])
+        suffix = "a" if idx == 0 else ("b" if idx == 1 else str(idx))
+        label = f"cam_{suffix} ({cam.name})"
+        if math.isfinite(cam_y) and cam_y < 0.0:
+            warnings.append(
+                {
+                    "code": "camera_under_floor",
+                    "camera": label,
+                    "camera_name": cam.name,
+                    "camera_y_m": cam_y,
+                    "camera_pos_unity_m": cam_unity_m.tolist(),
+                    "message": (
+                        f"{label}: camera optical center is below the aligned floor plane "
+                        f"(y={cam_y:.3f} m < 0.000 m); check stereo extrinsics or recalibrate T-pose."
+                    ),
+                }
+            )
+    return warnings
 
 
 def compute_tpose_alignment(

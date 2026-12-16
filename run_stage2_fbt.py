@@ -19,10 +19,16 @@ from tracker_stage1.calibration import (
     rotate_image,
     triangulate_keypoints,
     unrotate_points,
+    validate_intrinsics_sanity,
 )
 from tracker_stage1.capture import CameraStream
 from tracker_stage1.pose_estimator import POSE_MODES
-from tracker_stage2.alignment import TposeCalibrator, WorldAlignment, compute_tpose_alignment
+from tracker_stage2.alignment import (
+    TposeCalibrator,
+    WorldAlignment,
+    compute_tpose_alignment,
+    validate_alignment_sanity,
+)
 from tracker_stage2.filtering import (
     SMOOTH_PRESET_CYCLE,
     SMOOTH_PRESETS,
@@ -303,6 +309,18 @@ def run_replay(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Replay file is empty: {args.replay_raw}")
 
     cal_meta = _read_cal_metadata(args.calibration)
+    replay_cams = None
+    if args.calibration.is_file():
+        replay_cams = load_calibration(args.calibration)
+        for idx, rcam in enumerate(replay_cams):
+            suffix = "a" if idx == 0 else ("b" if idx == 1 else str(idx))
+            for w in validate_intrinsics_sanity(
+                rcam.K,
+                (rcam.width, rcam.height),
+                cam_label=f"cam_{suffix} ({rcam.name})",
+            ):
+                print(f"[cal] WARNING [{w['code']}]: {w['message']}", file=sys.stderr)
+
     alignment: WorldAlignment | None = None
     if args.alignment.is_file():
         alignment, warn = WorldAlignment.load(args.alignment, cal_meta)
@@ -319,6 +337,10 @@ def run_replay(args: argparse.Namespace) -> int:
         )
         alignment.save(args.alignment)
         print(f"[align] Auto-calibrated alignment from first {n_boot} replay frames -> {args.alignment}")
+
+    if alignment is not None and replay_cams is not None:
+        for w in validate_alignment_sanity(alignment, replay_cams):
+            print(f"[align] WARNING [{w['code']}]: {w['message']}", file=sys.stderr)
 
     skel_filter = SkeletonFilter(
         preset=args.smooth_preset,
@@ -557,6 +579,13 @@ def run_live(args: argparse.Namespace) -> int:
         f"Cam B: '{cam_b.name}' (src={src_b}, {cam_b.width}x{cam_b.height}), "
         f"separation={cam_sep_mm:.1f} mm"
     )
+    for cam_obj, cam_label in ((cam_a, f"cam_a ({cam_a.name})"), (cam_b, f"cam_b ({cam_b.name})")):
+        for w in validate_intrinsics_sanity(
+            cam_obj.K,
+            (cam_obj.width, cam_obj.height),
+            cam_label=cam_label,
+        ):
+            print(f"[cal] WARNING [{w['code']}]: {w['message']}", file=sys.stderr)
 
     tracker = RoiPoseTracker(
         mode=args.mode,
@@ -582,6 +611,8 @@ def run_live(args: argparse.Namespace) -> int:
             print(f"[align] WARNING: {warn}", file=sys.stderr)
         else:
             print(f"[align] Loaded T-pose alignment -> {args.alignment}")
+        for w in validate_alignment_sanity(alignment, cameras):
+            print(f"[align] WARNING [{w['code']}]: {w['message']}", file=sys.stderr)
     else:
         print(f"[align] {args.alignment} not found; press 'T' in GUI to capture T-pose.")
 
@@ -755,6 +786,8 @@ def run_live(args: argparse.Namespace) -> int:
                 if gesture_detector is not None:
                     gesture_detector.reset()
                 print(f"[align] Saved T-pose alignment -> {args.alignment}")
+                for w in validate_alignment_sanity(alignment, cameras):
+                    print(f"[align] WARNING [{w['code']}]: {w['message']}", file=sys.stderr)
 
             t_fro0 = time.perf_counter()
             unity_pts_m: np.ndarray | None = None

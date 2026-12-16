@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -227,6 +229,100 @@ def load_calibration(path: str | Path) -> list[CameraCalibration]:
             f"Expected at least 2 cameras in {cal_path}, found {len(cameras)}."
         )
     return cameras
+
+
+def validate_intrinsics_sanity(
+    K: np.ndarray,
+    image_size: tuple[int, int] | list[int],
+    cam_label: str = "cam",
+) -> list[dict[str, Any]]:
+    """Validate camera intrinsics matrix K against image dimensions and return structured warnings."""
+    warnings: list[dict[str, Any]] = []
+    K_arr = np.asarray(K, dtype=np.float64)
+    if K_arr.size != 9:
+        warnings.append(
+            {
+                "code": "fx_fy_non_positive_or_non_finite",
+                "camera": cam_label,
+                "message": f"{cam_label}: expected 3x3 intrinsic matrix K, got shape {K_arr.shape}.",
+            }
+        )
+        return warnings
+
+    K_mat = K_arr.reshape(3, 3)
+    fx = float(K_mat[0, 0])
+    fy = float(K_mat[1, 1])
+    cx = float(K_mat[0, 2])
+    cy = float(K_mat[1, 2])
+    width = float(image_size[0])
+    height = float(image_size[1])
+
+    if not np.all(np.isfinite(K_mat)) or fx <= 0.0 or fy <= 0.0:
+        warnings.append(
+            {
+                "code": "fx_fy_non_positive_or_non_finite",
+                "camera": cam_label,
+                "fx": fx,
+                "fy": fy,
+                "message": (
+                    f"{cam_label}: intrinsic matrix has non-finite values or non-positive focal lengths "
+                    f"(fx={fx}, fy={fy})."
+                ),
+            }
+        )
+
+    if math.isfinite(cx) and width > 0.0:
+        cx_offset_ratio = abs(cx - width / 2.0) / width
+        if cx_offset_ratio > 0.20:
+            warnings.append(
+                {
+                    "code": "cx_over_20_percent_away_from_center",
+                    "camera": cam_label,
+                    "cx": cx,
+                    "width": width,
+                    "offset_ratio": cx_offset_ratio,
+                    "message": (
+                        f"{cam_label}: principal point cx={cx:.2f} is {cx_offset_ratio * 100.0:.1f}% "
+                        f"away from image center ({width / 2.0:.1f} px for W={int(width)})."
+                    ),
+                }
+            )
+
+    if math.isfinite(cy) and height > 0.0:
+        cy_offset_ratio = abs(cy - height / 2.0) / height
+        if cy_offset_ratio > 0.20:
+            warnings.append(
+                {
+                    "code": "cy_over_20_percent_away_from_center",
+                    "camera": cam_label,
+                    "cy": cy,
+                    "height": height,
+                    "offset_ratio": cy_offset_ratio,
+                    "message": (
+                        f"{cam_label}: principal point cy={cy:.2f} is {cy_offset_ratio * 100.0:.1f}% "
+                        f"away from image center ({height / 2.0:.1f} px for H={int(height)})."
+                    ),
+                }
+            )
+
+    if math.isfinite(fx) and math.isfinite(fy) and fx > 0.0 and fy > 0.0:
+        aspect_diff_ratio = abs(fx - fy) / max(fx, fy)
+        if aspect_diff_ratio > 0.20:
+            warnings.append(
+                {
+                    "code": "fx_vs_fy_over_20_percent",
+                    "camera": cam_label,
+                    "fx": fx,
+                    "fy": fy,
+                    "diff_ratio": aspect_diff_ratio,
+                    "message": (
+                        f"{cam_label}: excessive focal aspect skew |fx - fy| / max(fx, fy) = "
+                        f"{aspect_diff_ratio * 100.0:.1f}% (fx={fx:.2f}, fy={fy:.2f})."
+                    ),
+                }
+            )
+
+    return warnings
 
 
 def validate_rotation_mode(mode: str) -> str:

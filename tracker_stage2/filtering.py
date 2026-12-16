@@ -500,6 +500,8 @@ class SkeletonFilter:
 
         self._last_valid_pos = np.full((26, 3), np.nan, dtype=np.float64)
         self._last_vel = np.zeros((26, 3), dtype=np.float64)
+        self._last_raw_pos = np.full((26, 3), np.nan, dtype=np.float64)
+        self._last_raw_vel = np.zeros((26, 3), dtype=np.float64)
         self._last_rel_offset = np.full((26, 3), np.nan, dtype=np.float64)
         self._last_seen_ts = np.full(26, -1e9, dtype=np.float64)
         self._last_raw_seen_ts = np.full(26, -1e9, dtype=np.float64)
@@ -547,6 +549,8 @@ class SkeletonFilter:
             flt.reset()
         self._last_valid_pos.fill(np.nan)
         self._last_vel.fill(0.0)
+        self._last_raw_pos.fill(np.nan)
+        self._last_raw_vel.fill(0.0)
         self._last_rel_offset.fill(np.nan)
         self._last_seen_ts.fill(-1e9)
         self._last_raw_seen_ts.fill(-1e9)
@@ -781,8 +785,19 @@ class SkeletonFilter:
                     if vel_norm > 6.0:
                         inst_vel = inst_vel * (6.0 / vel_norm)
                     self._last_vel[j] = 0.5 * self._last_vel[j] + 0.5 * inst_vel
+
+                    if bool(np.all(np.isfinite(self._last_raw_pos[j]))):
+                        raw_inst_vel = (raw_p - self._last_raw_pos[j]) / obs_dt
+                        raw_vnorm = float(np.linalg.norm(raw_inst_vel))
+                        if raw_vnorm > 6.0:
+                            raw_inst_vel = raw_inst_vel * (6.0 / raw_vnorm)
+                        self._last_raw_vel[j] = 0.5 * self._last_raw_vel[j] + 0.5 * raw_inst_vel
+                    else:
+                        self._last_raw_vel[j] = 0.0
                 else:
                     self._last_vel[j] = 0.0
+                    self._last_raw_vel[j] = 0.0
+                self._last_raw_pos[j] = raw_p.copy()
 
                 filtered_p = self._filters[j](raw_p, now_ts)
                 if bname is not None and out_val[parent_idx]:
@@ -816,16 +831,23 @@ class SkeletonFilter:
                     ref_len = self.bone_lengths_m.get(bname)
                     if ref_len is not None and ref_len > 0.05:
                         ray_o, ray_d = single_view_rays[j]
+                        gap_s = max(dt, now_ts - float(self._last_seen_ts[j]))
+                        # Disambiguate 2-root sphere intersections using unlagged raw prediction
+                        # rather than One-Euro-lagged _last_valid_pos, which lags behind tangent crossings.
+                        pred_pos = (
+                            self._last_raw_pos[j] + self._last_raw_vel[j] * min(gap_s, 0.10)
+                            if bool(np.all(np.isfinite(self._last_raw_pos[j])))
+                            else self._last_valid_pos[j]
+                        )
                         cand = intersect_ray_sphere(
                             ray_o,
                             ray_d,
                             out_pts[parent_idx],
                             ref_len,
-                            prev_pos=self._last_valid_pos[j],
+                            prev_pos=pred_pos,
                             miss_tol_m=self.ray_sphere_miss_tol_m,
                         )
                         if cand is not None:
-                            gap_s = max(dt, now_ts - float(self._last_seen_ts[j]))
                             allowed_ray_jump = min(
                                 self.ray_sphere_max_jump_m * max(1.0, gap_s / 0.0333),
                                 self.max_jump_m * max(1.0, gap_s / 0.0333),
@@ -837,6 +859,16 @@ class SkeletonFilter:
                                 if vnorm > 6.0:
                                     inst_vel = inst_vel * (6.0 / vnorm)
                                 self._last_vel[j] = 0.5 * self._last_vel[j] + 0.5 * inst_vel
+
+                                if bool(np.all(np.isfinite(self._last_raw_pos[j]))):
+                                    raw_inst_vel = (cand - self._last_raw_pos[j]) / obs_dt
+                                    raw_vnorm = float(np.linalg.norm(raw_inst_vel))
+                                    if raw_vnorm > 6.0:
+                                        raw_inst_vel = raw_inst_vel * (6.0 / raw_vnorm)
+                                    self._last_raw_vel[j] = 0.5 * self._last_raw_vel[j] + 0.5 * raw_inst_vel
+                                else:
+                                    self._last_raw_vel[j] = 0.0
+                                self._last_raw_pos[j] = cand.copy()
 
                                 filtered_p = self._filters[j](cand, now_ts)
                                 proj_p = self._project_bone_length(out_pts[parent_idx], filtered_p, bname)
@@ -887,6 +919,8 @@ class SkeletonFilter:
 
                     if bool(np.all(np.isfinite(step_p))):
                         self._last_valid_pos[j] = step_p
+                        self._last_raw_pos[j] = step_p.copy()
+                        self._last_raw_vel[j] *= 0.5
                         self._filters[j]._x_prev = step_p.copy()
                         self._filters[j]._t_prev = now_ts
                         out_pts[j] = step_p
