@@ -1,0 +1,466 @@
+================================================================================
+VRchattracker — ШПАРГАЛКА ВСІХ КОМАНД ТА CLI-АРГУМЕНТІВ
+================================================================================
+Робоча директорія : c:\Users\sv176\Documents\AI Projects\Gemini\VRchattracker
+Оболонка          : Windows PowerShell
+Важливі примітки  :
+  1. Для запуску .ps1-скриптів у PowerShell використовуйте:
+     powershell -ExecutionPolicy Bypass -File .\<script>.ps1 ...
+  2. Для HTTP-запитів у PowerShell викликайте саме curl.exe (а не curl,
+     бо curl у PowerShell є аліасом Invoke-WebRequest із іншим синтаксисом).
+  3. Під час створення цього файлу камери IP Webcam на 127.0.0.1:8081 та
+     127.0.0.1:8082 були офлайн (таймаут), тому в репозиторії підтверджено
+     лише URL відеопотоку /video. Інші HTTP-ендпоінти IP Webcam позначені як
+     [перевірити на телефоні через /status.json].
+
+================================================================================
+1. ADB І ПІДКЛЮЧЕННЯ ТЕЛЕФОНІВ (IP WEBCAM)
+================================================================================
+Призначення: прокидання локальних USB-портів з обох телефонів (IP Webcam на
+телефоні за замовчуванням слухає порт 8080) на ПК:
+  - Cam A -> http://127.0.0.1:8081/video
+  - Cam B -> http://127.0.0.1:8082/video
+
+--- Швидкий старт (PowerShell) ---
+adb devices -l
+adb -s <SERIAL_A> forward tcp:8081 tcp:8080
+adb -s <SERIAL_B> forward tcp:8082 tcp:8080
+adb forward --list
+
+--- Перелік ADB-команд ---
+adb devices                                       Показати підключені пристрої та їх <SERIAL>
+adb devices -l                                    Те саме з моделлю пристрою
+adb -s <SERIAL_A> forward tcp:8081 tcp:8080       Прокинути Cam A (порт 8080 телефону -> 8081 ПК)
+adb -s <SERIAL_B> forward tcp:8082 tcp:8080       Прокинути Cam B (порт 8080 телефону -> 8082 ПК)
+adb forward --list                                Перевірити активні USB-форварди
+adb -s <SERIAL_A> forward --remove tcp:8081       Зняти форвард для порту 8081
+adb -s <SERIAL_B> forward --remove tcp:8082       Зняти форвард для порту 8082
+adb forward --remove-all                          Зняти всі активні форварди
+
+--- Перевірка доступності потоків через curl.exe ---
+# Примітка: /status.json надійніший за `curl.exe -I .../video`, оскільки MJPEG-потік
+# /video може не відповідати коректно на HEAD-запит або зависати до таймауту.
+curl.exe -sS --max-time 2 http://127.0.0.1:8081/status.json          [перевірити на телефоні через /status.json]
+curl.exe -sS --max-time 2 http://127.0.0.1:8082/status.json          [перевірити на телефоні через /status.json]
+curl.exe -I --max-time 3 http://127.0.0.1:8081/video                 Перевірити HTTP-заголовки відеопотоку Cam A (менш надійно для MJPEG)
+curl.exe -I --max-time 3 http://127.0.0.1:8082/video                 Перевірити HTTP-заголовки відеопотоку Cam B (менш надійно для MJPEG)
+
+================================================================================
+2. КЕРУВАННЯ КАМЕРАМИ В IP WEBCAM (HTTP API)
+================================================================================
+Примітка: URL /video підтверджений у репозиторії (calibration.toml,
+intrinsics.json, tests/test_stream_sources.py). На момент генерації шпаргалки
+порти 8081 і 8082 були офлайн, тому решта ендпоінтів IP Webcam позначені як
+[перевірити на телефоні через /status.json].
+
+--- Відеопотоки та статус ---
+http://127.0.0.1:8081/video                       MJPEG-потік Cam A (підтверджено в репо)
+http://127.0.0.1:8082/video                       MJPEG-потік Cam B (підтверджено в репо)
+http://127.0.0.1:8081/videofeed                   Альтернативний MJPEG-потік [перевірити на телефоні через /status.json]
+http://127.0.0.1:8081/status.json                 Поточний стан і налаштування [перевірити на телефоні через /status.json]
+http://127.0.0.1:8081/status.json?show_avail=1    Стан + перелік доступних значень на пристрої [перевірити на телефоні через /status.json]
+
+--- Налаштування сенсора, експозиції, фокусу та якості ---
+(Для Cam B замініть порт 8081 на 8082)
+/settings/manual_sensor?set=on                    Увімкнути ручне керування сенсором (on/off) [перевірити на телефоні через /status.json]
+/settings/exposure_ns?set=<NS>                    Експозиція в наносекундах (напр. 8333333 = ~1/120 с, 16666666 = ~1/60 с) [перевірити на телефоні через /status.json]
+/settings/iso?set=<VALUE>                         Чутливість ISO (напр. 400, 800) [перевірити на телефоні через /status.json]
+/settings/focusmode?set=<MODE>                    Режим фокусу (off, manual, continuous-video, auto) [перевірити на телефоні через /status.json]
+/focus                                            Одноразовий автофокус [перевірити на телефоні через /status.json]
+/settings/focus_distance?set=<VAL>                Дистанція ручного фокусу [перевірити на телефоні через /status.json]
+/settings/whitebalance?set=<MODE>                 Баланс білого (auto, daylight, incandescent, fluorescent) [перевірити на телефоні через /status.json]
+/settings/video_size?set=<WxH>                    Роздільність відео (напр. 640x480 або 1280x720) [перевірити на телефоні через /status.json]
+/settings/quality?set=<1..100>                    Якість MJPEG-стиснення (напр. 70) [перевірити на телефоні через /status.json]
+
+--- Готові команди PowerShell / curl.exe для портів 8081 і 8082 ---
+# 1) Перевірити доступні значення на обох камерах:
+curl.exe -sS --max-time 2 "http://127.0.0.1:8081/status.json?show_avail=1"
+curl.exe -sS --max-time 2 "http://127.0.0.1:8082/status.json?show_avail=1"
+
+# 2) Пакетно зафіксувати параметри для обох портів (8081 і 8082) [перевірити на телефоні через /status.json]:
+foreach ($p in 8081, 8082) {
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/video_size?set=1280x720"
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/quality?set=70"
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/manual_sensor?set=on"
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/exposure_ns?set=20000000" # 16666666 = ~1/60 с, 20000000 = 20 мс
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/iso?set=800"
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/focusmode?set=off"
+    curl.exe -sS --max-time 2 "http://127.0.0.1:$p/settings/whitebalance?set=daylight"
+}
+
+================================================================================
+3. КАЛІБРУВАННЯ КАМЕР (calibrate_stereo.py)
+================================================================================
+Підкоманди скрипта: лише `mono` та `stereo`.
+Примітка: окремої CLI-підкоманди для генерації дошки немає; параметри ChArUco
+задані в коді: 5x3 клітинки, square_length_mm=55.0, marker_length_mm=44.0,
+словник cv2.aruco.DICT_4X4_250.
+
+--- Швидкі приклади (mono) ---
+# Калібрування моно-матриці для IP Webcam (Cam A та Cam B):
+python calibrate_stereo.py mono --cam a --source http://127.0.0.1:8081/video --out intrinsics.json
+python calibrate_stereo.py mono --cam b --source http://127.0.0.1:8082/video --out intrinsics.json
+
+# Калібрування за індексом OpenCV:
+python calibrate_stereo.py mono --cam a --index 0 --width 640 --height 480
+
+--- Швидкі приклади (stereo) ---
+python calibrate_stereo.py stereo --cam0 http://127.0.0.1:8081/video --cam1 http://127.0.0.1:8082/video --intrinsics intrinsics.json --out calibration.toml --cam-a-delay-ms 79.0
+
+--- Повний перелік аргументів: calibrate_stereo.py mono ---
+--cam {a,b}                   (обов'язковий) Камера: a (111f) або b (0002)
+--index INDEX                 Індекс камери або URL (default: 0 для a, 2 для b)
+--source SOURCE               Джерело: цілий індекс (0, 1) або URL (http://..., rtsp://...) (default: None)
+--width WIDTH                 Ширина захоплення (default: 640 для a, 1280 для b, auto для URL)
+--height HEIGHT               Висота захоплення (default: 480 для a, 720 для b, auto для URL)
+--out OUT                     Вихідний JSON-файл intrinsics (default: intrinsics.json)
+--min-corners MIN_CORNERS     Мінімум кутів ChArUco на кадр (default: 6)
+--target-samples N            Цільова кількість кадрів (default: 25)
+--fix-aspect / --no-fix-aspect        Застосувати cv2.CALIB_FIX_ASPECT_RATIO (default: enabled)
+--zero-tangent / --no-zero-tangent    Застосувати cv2.CALIB_ZERO_TANGENT_DIST (default: enabled)
+--free-principal-point        Діагностичний opt-out: не фіксувати cx, cy у центрі кадру (default: off)
+--fit-k2                      Діагностичний opt-out: оцінювати k2 на додачу до k1 (default: off)
+--legacy-pattern              Використовувати legacy-шаблон OpenCV ChArUco (default: off)
+
+Гарячі клавіші GUI (mono):
+  SPACE = захопити кадр вручну | A = автозахоплення on/off | C = калібрувати зараз (>=3 кадрів) | Q/ESC = вихід
+
+--- Повний перелік аргументів: calibrate_stereo.py stereo ---
+--cam0, --cam-a CAM0          Перевизначити джерело Cam A (індекс або URL) (default: None, береться з intrinsics/defaults)
+--cam1, --cam-b CAM1          Перевизначити джерело Cam B (індекс або URL) (default: None, береться з intrinsics/defaults)
+--intrinsics INTRINSICS       Вхідний JSON-файл intrinsics (default: intrinsics.json)
+--out OUT                     Вихідний файл calibration.toml (default: calibration.toml)
+--cam-a-delay-ms MS           Відставання Cam B відносно Cam A у мс (default: 79.0)
+--max-sync-err-ms MS          Максимально допустима похибка синхронізації у мс (default: 40.0)
+--min-common-corners N        Мінімум спільних кутів на пару кадрів (default: 6)
+--outlier-px PX               Максимальна симетрична RMS-помилка репроекції на пару в px (default: 2.5)
+--target-pairs N              Цільова кількість стереопар (default: 20)
+--legacy-pattern              Використовувати legacy-шаблон OpenCV ChArUco (default: off)
+
+Гарячі клавіші GUI (stereo):
+  SPACE = захопити пару | A = автозахоплення | [ / ] = зменшити/збільшити delay на 5 мс | C = калібрувати | Q/ESC = вихід
+
+================================================================================
+4. КАЛІБРУВАННЯ ЗАТРИМКИ КАМЕР (cam_sync_probe.py)
+================================================================================
+Примітка: --cam-a / --cam0 та --cam-b / --cam1 приймають як цілі індекси
+OpenCV (0, 2), так і HTTP/RTSP URL (http://..., rtsp://...). Для URL-потоків
+використовується FFmpeg + LatestFrameCapture (той самий потік вичитування
+найсвіжішого кадру, що й у run_stage2_fbt.py), а параметри --width/--height/
+--fps/--backend ігноруються.
+
+--- Швидкі приклади ---
+# IP Webcam URL (готова команда PowerShell для 1280x720 потоків):
+python cam_sync_probe.py --cam-a http://127.0.0.1:8081/video --cam-b http://127.0.0.1:8082/video --flashes 25 --out-dir .\cam_sync_out
+
+# Локальні індекси OpenCV:
+python cam_sync_probe.py --list
+python cam_sync_probe.py --cam-a 0 --cam-b 2 --width 640 --height 480 --fps 30 --flashes 25 --out-dir .\cam_sync_out
+
+--- Повний перелік аргументів ---
+--list                        Показати доступні індекси камер і вийти
+--max-index MAX_INDEX         Максимальний індекс для --list (default: 7)
+--cam-a, --cam0 CAM_A         Джерело камери A: індекс OpenCV (0, 1) або URL потоку (http://..., rtsp://...) (default: 0)
+--cam-b, --cam1 CAM_B         Джерело камери B: індекс OpenCV (0, 1) або URL потоку (http://..., rtsp://...) (default: 1)
+--width WIDTH                 Бажана ширина кадру для індексних камер (для URL ігнорується, default: 640)
+--height HEIGHT               Бажана висота кадру для індексних камер (для URL ігнорується, default: 480)
+--fps FPS                     Бажаний FPS для індексних камер (для URL ігнорується, default: 30)
+--backend {dshow,msmf,any}    OpenCV backend для індексних камер; URL завжди використовують FFmpeg (default: dshow)
+--flashes FLASHES             Кількість спалахів у тесті [F] (default: 25)
+--fullscreen                  Відкрити вікно Sync Target на весь екран (default: off)
+--out-dir OUT_DIR             Папка для звіту й скріншотів (default: .\cam_sync_out)
+
+Гарячі клавіші GUI:
+  F = запустити тест спалахами | S = зберегти пару кадрів секундоміра (pair_XXX.png) | Q/ESC = вихід
+
+--- Як читати cam_sync_out/sync_report.json і знак офсету ---
+1. Головна метрика у звіті:
+     "relative_offset_b_minus_a_ms": { "p50": ..., "mean": ..., "std": ..., "spread_p95_p05": ... }
+   У коді cam_sync_probe.py обчислюється: diff = lat_b - lat_a (затримка Cam B мінус Cam A).
+2. У синхронізаторі Stage 2 (tracker_stage2/sync_engine.py):
+     target_b_ts = candidate_a.ts + (cam_a_delay_ms * 0.001)
+3. Правило знаку для --cam-a-delay-ms:
+   - Якщо relative_offset_b_minus_a_ms.p50 > 0 (наприклад, +78.33 ms, як у поточному
+     cam_sync_out/sync_report.json) -> камера B відстає від камери A, передавайте
+     ДОДАТНЕ значення: --cam-a-delay-ms 78.3 (дефолт у скриптах: 79.0).
+   - Якщо relative_offset_b_minus_a_ms.p50 < 0 -> камера A відстає від B,
+     передавайте ВІД'ЄМНЕ значення: --cam-a-delay-ms -XX.X.
+
+================================================================================
+5. ТРЕКІНГ STAGE 1 ТА STAGE 2 (run_stage1_tracker.py, run_stage2_fbt.py)
+================================================================================
+
+--------------------------------------------------------------------------------
+5A. Stage 1: Діагностика 3D-тріангуляції (run_stage1_tracker.py)
+--------------------------------------------------------------------------------
+--- Швидкий приклад ---
+python run_stage1_tracker.py --calibration calibration.toml --cam-a-delay-ms 79.0 --mode balanced
+
+--- Повний перелік аргументів (13) ---
+--calibration CALIBRATION     Шлях до calibration.toml (default: calibration.toml)
+--cam-a-delay-ms MS           Відставання Cam B відносно Cam A у мс (default: 79.0)
+--max-sync-err-ms MS          Макс. допустима похибка синхронізації у мс (default: 40.0)
+--cam-a-rotate {none,cw90,ccw90,180}  Поворот кадру Cam A перед інференсом (default: cw90)
+--cam-b-rotate {none,cw90,ccw90,180}  Поворот кадру Cam B перед інференсом (default: none)
+--min-score MIN_SCORE         Мін. впевненість 2D-ключової точки для DLT (default: 0.35)
+--max-reproj-px PX            Макс. помилка репроекції на камеру в px (default: 12.0)
+--det-interval N              Запускати детектор людини кожні N кадрів (default: 1)
+--mode {lightweight,balanced,performance}  Режим RTMPose/YOLOX (default: balanced)
+--duration DURATION           Тривалість роботи в сек; 0 = до виходу (default: 0)
+--no-gui                      Вимкнути діагностичне вікно OpenCV (default: off)
+--out-dir OUT_DIR             Папка для stage1_summary.json (default: .\stage1_out)
+--allow-cpu                   Дозволити CPUExecutionProvider fallback без CUDA/TensorRT (default: off)
+
+--------------------------------------------------------------------------------
+5B. Stage 2: VRChat FBT пайплайн (run_stage2_fbt.py)
+--------------------------------------------------------------------------------
+Усі 44 CLI-аргументи згруповані за призначенням:
+
+[1] Джерела камер і синхронізація:
+--calibration CALIBRATION     Шлях до calibration.toml (default: calibration.toml)
+--cam0, --cam-a CAM0          Перевизначити Cam A: індекс (0, 1) або URL (http://..., rtsp://...) (default: None)
+--cam1, --cam-b CAM1          Перевизначити Cam B: індекс (0, 1) або URL (http://..., rtsp://...) (default: None)
+--cam-a-delay-ms MS           Відставання Cam B відносно Cam A у мс (default: 79.0)
+--max-sync-err-ms MS          Макс. допустима похибка синхронізації у мс (default: 40.0)
+--sync-mode {fresh_a,latest_b}  Режим підбору пар кадрів (default: fresh_a)
+--cam-a-rotate {none,cw90,ccw90,180}  Поворот Cam A перед інференсом (default: none)
+--cam-b-rotate {none,cw90,ccw90,180}  Поворот Cam B перед інференсом (default: none)
+
+[2] ROI та інференс:
+--mode {lightweight,balanced,performance}  Режим RTMPose/YOLOX (default: balanced)
+--min-score MIN_SCORE         Мін. впевненість 2D-ключової точки (default: 0.35)
+--max-reproj-px PX            Макс. похибка DLT-репроекції в px (default: 12.0)
+--roi-pad ROI_PAD             Коефіцієнт відступу ROI навколо скелета (default: 0.30)
+--roi-min-joints N            Мін. валідних суглобів для утримання ROI-трекінгу (default: 6)
+--redetect-interval N         Періодичний редетект YOLOX кожні N кадрів; 0 = лише при втраті (default: 0)
+--allow-cpu                   Дозволити CPUExecutionProvider, якщо GPU недоступний (default: off)
+
+[3] Фільтрація та кінематика:
+--smooth-preset {snappy,balanced,smooth}  Пресет згладжування (default: balanced)
+--max-jump-m M                Кінематичний поріг стрибка за один крок у метрах (default: 0.28)
+--max-hold-ms MS              Тривалість утримання при короткому перекритті в мс (default: 150.0)
+--bone-length-tol RATIO       Допуск довжини кістки; < 0 вимикає обмеження (default: 0.08)
+
+[4] T-pose alignment і профіль ригу:
+--alignment ALIGNMENT         Шлях до JSON вирівнювання T-pose (default: tpose_alignment.json)
+--profile {3pt,6pt,8pt}       Профіль трекерів VRChat (default: 3pt)
+--head-align {none,pulse,continuous}  Режим вирівнювання голови VRChat (default: pulse)
+--sole-offset-mm MM           Товщина підошви під п'ятою/носком у мм (default: 20.0)
+--scale-factor SCALE          Множник масштабу світу Unity (default: 1.0)
+
+[5] Виводи: SteamVR / OSC / Жести / Blender / Web Remote:
+--tracker-backend {steamvr,osc}  Бекенд трекерів: нативний SteamVR SlimeVR pipe або VRChat OSC (default: steamvr)
+--steamvr-pipe PIPE           Шлях до Named Pipe SlimeVR-OpenVR-Driver (default: \\.\pipe\SlimeVRDriver)
+--osc-host HOST               Цільовий хост VRChat OSC (default: 127.0.0.1)
+--osc-port PORT               Цільовий UDP-порт VRChat OSC (default: 9000)
+--osc-gestures / --no-osc-gestures  Надсилати OSC для 3D-макрожестів /input/* і /avatar/parameters/* (default: enabled)
+--gestures / --no-gestures    Увімкнути 3D макро-жести без рук (default: enabled)
+--gestures-config PATH        Шлях до gestures_config.json (default: gestures_config.json)
+--no-beep                     Вимкнути звуковий сигнал winsound.Beep для жестів (default: off)
+--blender-preview             Транслювати живий 3D-скелет і трекери в Blender через UDP (default: off)
+--blender-host HOST           Цільовий хост Blender UDP (default: 127.0.0.1)
+--blender-port PORT           Цільовий порт Blender UDP (default: 9870)
+--web-remote                  Увімкнути легкий мобільний LAN PWA web remote (default: off)
+--web-remote-port PORT        HTTP/WebSocket порт web remote (default: 8090)
+
+[6] Запис, replay, GUI та діагностика:
+--duration DURATION           Тривалість роботи в сек; 0 = до виходу (default: 0)
+--no-gui                      Вимкнути діагностичне вікно OpenCV (default: off)
+--dry-run                     Формувати OSC-пакети без відправлення UDP-трафіку (default: off)
+--record-raw PATH             Записати сирі тріангульовані 3D-точки у .npz (default: None)
+--replay-raw PATH             Відтворити сирі тріангульовані 3D-точки з .npz (default: None)
+--out-dir OUT_DIR             Папка для stage2_summary.json (default: stage2_out)
+--safe-hotkeys                Перевести гарячі клавіші GUI на F1-F6 (захист від конфлікту з VR-Emulator-Driver)
+
+Гарячі клавіші GUI (run_stage2_fbt.py):
+  Звичайний режим : T/F1 = T-pose (3с) | H/F2 = HeadPulse | P/F3 = Профіль (3pt/6pt/8pt) |
+                    F/F4 = Пресет згладжування | O/F5 = Пауза OSC | [/] = Затримка +-2 мс | Q/ESC/F6 = Вихід
+  З --safe-hotkeys: F1 = T-pose | F2 = HeadPulse | F3 = Профіль | F4 = Згладжування |
+                    F5 = Пауза OSC | [/] = Затримка +-2 мс | F6/ESC = Вихід
+
+--------------------------------------------------------------------------------
+5C. Готові «бойові» пресети запуску Stage 2
+--------------------------------------------------------------------------------
+Примітка: у пресетах 2 і 3 нижче явно задано --roi-pad 0.45 --max-jump-m 0.45;
+у коді run_stage2_fbt.py дефолти залишаються 0.30 та 0.28 відповідно, якщо їх не перевизначити.
+
+1) Звичайний бойовий запуск у SteamVR (SlimeVR pipe) через лаунчер:
+   powershell -ExecutionPolicy Bypass -File .\launch_vrchat_fbt.ps1 -Profile 3pt -SafeHotkeys -AutoPort
+
+2) Прямий запуск у SteamVR (8pt) з URL-камерами та мобільним Web Remote:
+   python run_stage2_fbt.py --cam0 http://127.0.0.1:8081/video --cam1 http://127.0.0.1:8082/video --profile 8pt --tracker-backend steamvr --roi-pad 0.45 --max-jump-m 0.45 --safe-hotkeys --web-remote
+
+3) Live-тест у Blender (паралельно відкрийте Blender із tools/blender_fbt_viewer.py):
+   python run_stage2_fbt.py --blender-preview --dry-run --roi-pad 0.45 --max-jump-m 0.45 --safe-hotkeys
+
+4) Діагностичний запуск із GUI без відправлення в SteamVR/VRChat (--dry-run):
+   python run_stage2_fbt.py --dry-run --safe-hotkeys
+
+5) Запис 30-секундного сирого 3D-потоку для подальших офлайн-тестів:
+   python run_stage2_fbt.py --duration 30 --dry-run --record-raw stage2_out/live_raw_30s.npz
+
+6) Офлайн replay на реальному записі без камер:
+   python run_stage2_fbt.py --replay-raw stage2_out/live_raw_30s.npz --alignment tpose_alignment.json --gestures --no-gui --dry-run --out-dir stage2_out_gesture_fp
+
+================================================================================
+6. ДОПОМІЖНІ СКРИПТИ ТА БЕНЧМАРКИ
+================================================================================
+
+--------------------------------------------------------------------------------
+6A. benchmark_stage2_replay.py — Бенчмарк пресетів згладжування
+--------------------------------------------------------------------------------
+Призначення: проганяє записаний 3D-потік через snappy/balanced/smooth та A/B
+тести, формує звіт у stage2_out/replay_benchmark_report.md.
+
+--- Швидкий приклад ---
+python benchmark_stage2_replay.py --replay-raw stage2_out/live_raw_30s.npz --alignment tpose_alignment.json --out-dir stage2_out
+
+--- Повний перелік аргументів (4) ---
+--replay-raw REPLAY_RAW       Шлях до записаного .npz (default: stage2_out/live_raw_30s.npz)
+--alignment ALIGNMENT         Шлях до tpose_alignment.json (default: tpose_alignment.json)
+--calibration CALIBRATION     Шлях до calibration.toml (default: calibration.toml)
+--out-dir OUT_DIR             Папка для replay_benchmark_report.md (default: stage2_out)
+
+--------------------------------------------------------------------------------
+6B. tools/replay_to_blender.py — Відтворення .npz у Blender UDP Viewer
+--------------------------------------------------------------------------------
+--- Швидкий приклад ---
+python tools\replay_to_blender.py --input stage2_out/live_raw_30s.npz --smooth-preset balanced --loop
+
+--- Повний перелік аргументів (12) ---
+--input INPUT                 Шлях до .npz файлу (default: stage2_out/live_raw_30s.npz)
+--alignment ALIGNMENT         Шлях до T-pose alignment JSON (default: tpose_alignment.json)
+--calibration CALIBRATION     Шлях до calibration.toml (default: calibration.toml)
+--host HOST                   UDP-хост Blender viewer (default: 127.0.0.1)
+--port PORT                   UDP-порт Blender viewer (default: 9870)
+--fps FPS                     Темп відтворення у FPS (default: 30.0)
+--loop                        Зациклити відтворення до Ctrl+C (default: off)
+--smooth-preset {snappy,balanced,smooth}  Пресет згладжування (default: balanced)
+--max-jump-m M                Поріг кінематичного стрибка в метрах (default: 0.28)
+--max-hold-ms MS              Тривалість утримання при оклюзії в мс (default: 150.0)
+--sole-offset-mm MM           Fallback зсув підошви в мм (default: 20.0)
+--scale-factor SCALE          Fallback множник масштабу (default: 1.0)
+
+--------------------------------------------------------------------------------
+6C. tools/blender_fbt_viewer.py — 3D-манекен та персонаж у Blender (3.6 - 5.x)
+--------------------------------------------------------------------------------
+Як підключити та запустити:
+1) З командного рядка (відкриває Blender із завантаженим в'юером):
+   blender --python tools/blender_fbt_viewer.py
+
+2) Headless self-test імпорту й прив'язки моделі (без GUI Blender):
+   blender --background --python tools/blender_fbt_viewer.py -- --test-import
+   blender --background --python tools/blender_fbt_viewer.py -- --test-import --model models\<file>.glb
+
+3) Уручну всередині Blender UI:
+   - Відкрийте вкладку Scripting -> Open -> виберіть tools/blender_fbt_viewer.py -> Run Script.
+   - У 3D Viewport натисніть клавішу N -> відкрийте вкладку "VRCT FBT" -> панель "VRCT FBT Viewer".
+   - Натисніть "Start Live Receive" (слухає UDP 127.0.0.1:9870).
+   - Доступні кнопки панелі: Build Mannequin, Import & Bind Character, Reset Pose, Start Live Receive, Stop.
+   - Далі запустіть трекер із --blender-preview або replay_to_blender.py.
+
+--------------------------------------------------------------------------------
+6D. freemocap_ws_probe.py — Коротко про WebSocket-зонд FreeMoCap
+--------------------------------------------------------------------------------
+Призначення: підключається до WebSocket-потоку FreeMoCap, вимірює пропускну
+здатність і джитер, зберігає семпли схеми у JSON.
+
+--- Швидкий приклад ---
+python freemocap_ws_probe.py --duration 30 --out-dir .\freemocap_probe_out
+
+--- Повний перелік аргументів (5) ---
+--url URL                     Явний WebSocket URI (якщо не задано, перебирає стандартні адреси FreeMoCap) (default: None)
+--duration DURATION           Тривалість захоплення в сек (default: 30)
+--out-dir OUT_DIR             Папка для збереження результатів (default: .\freemocap_probe_out)
+--max-sample-bytes N          Ліміт обрізання прев'ю в консолі в байтах (default: 1500)
+--ack-frames / --no-ack-frames  Надсилати frameAcknowledgment для продовження потоку (default: enabled)
+
+================================================================================
+7. POWERSHELL-СКРИПТИ STEAMVR ТА ЗАПУСКУ
+================================================================================
+
+--------------------------------------------------------------------------------
+7A. launch_vrchat_fbt.ps1 — Preflight-перевірка та запуск Stage 2
+--------------------------------------------------------------------------------
+--- Швидкі приклади ---
+# Тільки перевірка оточення (SteamVR, драйвери, порт 9000, calibration.toml) без старту камер:
+powershell -ExecutionPolicy Bypass -File .\launch_vrchat_fbt.ps1 -CheckOnly
+
+# Бойовий запуск (SteamVR + 3pt + безпечні клавіші + автовизначення порту VRChat):
+powershell -ExecutionPolicy Bypass -File .\launch_vrchat_fbt.ps1 -Profile 3pt -SafeHotkeys -AutoPort
+
+--- Повний перелік параметрів (11) ---
+-Profile {3pt|6pt|8pt}        Профіль трекерів (default: 3pt)
+-TrackerBackend {steamvr|osc} Бекенд трекерів (default: steamvr)
+-OscPort <int>                Цільовий UDP-порт VRChat OSC (default: 9000)
+-AutoPort                     Автоматично вибрати єдиний UDP-сокет VRChat.exe (switch)
+-DryRun                       Передати --dry-run у run_stage2_fbt.py (switch)
+-SafeHotkeys                  Передати --safe-hotkeys (F1-F6) у run_stage2_fbt.py (switch)
+-NoGestures                   Передати --no-gestures (switch)
+-NoOscGestures                Передати --no-osc-gestures (switch)
+-NoBeep                       Передати --no-beep (switch)
+-SkipSteamCheck               Пропустити перевірку процесів SteamVR/VRChat (switch)
+-CheckOnly                    Лише виконати preflight-перевірку й вийти (switch)
+
+--------------------------------------------------------------------------------
+7B. steamvr_mode.ps1 — Безпечний перемикач режимів SteamVR
+--------------------------------------------------------------------------------
+Примітка: перед змінами автоматично робить бекап у .\steamvr_backup\pre_switch_<timestamp>\,
+перевіряє JSON і ніколи не завершує VRChat.exe примусово.
+
+--- Швидкі приклади ---
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode audit
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode driver4vr_slimevr
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode driver4vr
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode slimevr
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode emulator
+powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode restore
+
+--- Повний перелік параметрів (2) ---
+-Mode {audit|driver4vr|driver4vr_slimevr|slimevr|emulator|restore}
+                              Режим роботи (default: audit):
+                                audit             - аудит steamvr.vrsettings, драйверів, порту 9000 і SlimeVR pipes
+                                driver4vr         - Driver4VR + штатний null driver
+                                driver4vr_slimevr - Driver4VR + SlimeVR OpenVR driver (активує кілька драйверів)
+                                slimevr           - лише SlimeVR OpenVR driver
+                                emulator          - VR-Emulator-Driver V1 (forcedDriver=null)
+                                restore           - відкат до базового бекапу steamvr_backup\20261212_043741
+-Force                        Дозволяє зупинити запущені vrserver/vrmonitor перед перемиканням (switch)
+
+--------------------------------------------------------------------------------
+7C. restore_steamvr.ps1 — Відкат конфігурації SteamVR з резервної копії
+--------------------------------------------------------------------------------
+--- Швидкі приклади ---
+# Відкотити з найновішої папки у .\steamvr_backup\:
+powershell -ExecutionPolicy Bypass -File .\restore_steamvr.ps1
+
+# Відкотити з конкретної папки:
+powershell -ExecutionPolicy Bypass -File .\restore_steamvr.ps1 -BackupDir .\steamvr_backup\20261212_043741
+
+--- Повний перелік параметрів (1) ---
+-BackupDir <string>           Шлях до папки бекапу (default: "" — бере найновіший каталог у .\steamvr_backup\)
+
+================================================================================
+8. ТЕСТИ ТА БАЗОВА ГІГІЄНА GIT
+================================================================================
+
+--- Запуск тестів (pytest) ---
+python -m pytest                                  Запустити всі тести в репозиторії
+python -m pytest -v tests\                        Запустити модульні тести у папці tests\
+python -m pytest -v test_calibrate_stereo.py      Тести калібрування
+python -m pytest -v test_stage1_tracker.py        Тести Stage 1
+python -m pytest -v test_stage2_fbt.py            Тести Stage 2
+python -m pytest -v test_freemocap_ws_probe.py    Тести FreeMoCap probe
+
+--- Перевірка синтаксису Python (py_compile) ---
+python -m py_compile calibrate_stereo.py cam_sync_probe.py run_stage1_tracker.py run_stage2_fbt.py benchmark_stage2_replay.py freemocap_ws_probe.py tools\replay_to_blender.py
+
+--- Базові команди Git і безпечний відкат ---
+git status                                        Перевірити змінені та невідстежувані файли
+git status --short                                Короткий статус
+git diff                                          Переглянути локальні правки у відстежуваних файлах
+git diff --stat                                   Статистика змінених файлів
+git log -n 5 --oneline                            Останні 5 комітів
+git restore <file>                                Безпечно відкотити локальні правки у файлі (перевірте git status спершу!)
+git restore --staged <file>                       Прибрати файл із staging (git add) без втрати змін
+================================================================================

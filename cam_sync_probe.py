@@ -12,6 +12,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from tracker_stage1.calibration import is_stream_url, parse_camera_source
+from tracker_stage1.capture import LatestFrameCapture, TimestampedFrame
+
 
 BACKENDS = {
     "dshow": cv2.CAP_DSHOW,
@@ -23,23 +26,20 @@ BACKENDS = {
 class CameraReader:
     """Reads frames continuously in a dedicated thread to avoid sequential capture skew."""
 
-    def __init__(self, index: int, width: int, height: int, fps: int, backend: int, label: str) -> None:
-        self.index = index
+    def __init__(
+        self,
+        source: int | str,
+        width: int,
+        height: int,
+        fps: int,
+        backend: int,
+        label: str,
+        startup_timeout_s: float = 5.0,
+    ) -> None:
+        self.source: int | str = parse_camera_source(source)
+        self.is_url: bool = is_stream_url(self.source)
+        self.index: int | None = self.source if isinstance(self.source, int) else None
         self.label = label
-        self.cap = cv2.VideoCapture(index, backend)
-        if not self.cap.isOpened():
-            raise RuntimeError(f"Не вдалося відкрити камеру {label} (index={index})")
-
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if width > 0 and height > 0:
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        if fps > 0:
-            self.cap.set(cv2.CAP_PROP_FPS, fps)
-
-        self.actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.actual_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.reported_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -48,11 +48,67 @@ class CameraReader:
         self._luma_samples: deque[tuple[float, float]] = deque(maxlen=4000)
         self._frame_timestamps: deque[float] = deque(maxlen=4000)
         self._read_failures = 0
+        self.cap: cv2.VideoCapture | None = None
+        self._thread: threading.Thread | None = None
+        self._url_capture: LatestFrameCapture | None = None
 
-        self._thread = threading.Thread(target=self._loop, name=f"cam-{label}-{index}", daemon=True)
-        self._thread.start()
+        if self.is_url:
+            self._url_capture = LatestFrameCapture(
+                source=self.source,
+                width=None,
+                height=None,
+                target_fps=fps,
+                label=label,
+                startup_timeout_s=startup_timeout_s,
+                on_frame=self._on_url_frame,
+            )
+            self.actual_width = self._url_capture.actual_width
+            self.actual_height = self._url_capture.actual_height
+            self.reported_fps = self._url_capture.reported_fps
+        else:
+            assert self.index is not None
+            self.cap = cv2.VideoCapture(self.index, backend)
+            if not self.cap.isOpened():
+                raise RuntimeError(f"Не вдалося відкрити камеру {label} (index={self.index})")
+
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if width > 0 and height > 0:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if fps > 0:
+                self.cap.set(cv2.CAP_PROP_FPS, fps)
+
+            self.actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            self.actual_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self.reported_fps = float(self.cap.get(cv2.CAP_PROP_FPS))
+
+            self._thread = threading.Thread(
+                target=self._loop,
+                name=f"cam-{label}-{self.index}",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _record_frame(self, frame: np.ndarray, ts: float) -> None:
+        h, w = frame.shape[:2]
+        y1, y2 = int(h * 0.30), int(h * 0.70)
+        x1, x2 = int(w * 0.30), int(w * 0.70)
+        roi = frame[y1:y2, x1:x2]
+        luma = float(roi.mean())
+
+        with self._lock:
+            self.actual_width = w
+            self.actual_height = h
+            self._latest_frame = frame
+            self._latest_ts = ts
+            self._luma_samples.append((ts, luma))
+            self._frame_timestamps.append(ts)
+
+    def _on_url_frame(self, item: TimestampedFrame) -> None:
+        self._record_frame(item.image, item.ts)
 
     def _loop(self) -> None:
+        assert self.cap is not None
         while not self._stop.is_set():
             ok, frame = self.cap.read()
             ts = time.perf_counter()
@@ -60,18 +116,7 @@ class CameraReader:
                 self._read_failures += 1
                 time.sleep(0.002)
                 continue
-
-            h, w = frame.shape[:2]
-            y1, y2 = int(h * 0.30), int(h * 0.70)
-            x1, x2 = int(w * 0.30), int(w * 0.70)
-            roi = frame[y1:y2, x1:x2]
-            luma = float(roi.mean())
-
-            with self._lock:
-                self._latest_frame = frame
-                self._latest_ts = ts
-                self._luma_samples.append((ts, luma))
-                self._frame_timestamps.append(ts)
+            self._record_frame(frame, ts)
 
     def get_latest(self) -> tuple[np.ndarray | None, float]:
         with self._lock:
@@ -88,8 +133,17 @@ class CameraReader:
         with self._lock:
             ts_list = [t for t in self._frame_timestamps if t >= now - window_sec]
 
+        read_failures = (
+            self._url_capture.read_failures
+            if self._url_capture is not None
+            else self._read_failures
+        )
         if len(ts_list) < 2:
-            return {"frames": len(ts_list), "effective_fps": 0.0}
+            return {
+                "frames": len(ts_list),
+                "effective_fps": 0.0,
+                "read_failures": read_failures,
+            }
 
         deltas_ms = [(ts_list[i] - ts_list[i - 1]) * 1000.0 for i in range(1, len(ts_list))]
         span = ts_list[-1] - ts_list[0]
@@ -98,13 +152,18 @@ class CameraReader:
             "effective_fps": round((len(ts_list) - 1) / span, 2) if span > 0 else 0.0,
             "delta_ms": summarize_series(deltas_ms),
             "stalls_gt_100ms": sum(1 for d in deltas_ms if d > 100.0),
-            "read_failures": self._read_failures,
+            "read_failures": read_failures,
         }
 
     def close(self) -> None:
+        if self._url_capture is not None:
+            self._url_capture.close()
+            return
         self._stop.set()
-        self._thread.join(timeout=1.5)
-        self.cap.release()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+        if self.cap is not None:
+            self.cap.release()
 
 
 def summarize_series(values: list[float]) -> dict:
@@ -211,6 +270,23 @@ def pump_wait(duration_sec: float) -> bool:
     return True
 
 
+def detect_flash_edge_ms(cam: CameraReader, t_flip: float) -> float | None:
+    """Return display-to-OpenCV latency in ms for a black->white transition at t_flip."""
+    pre = [l for _, l in cam.get_luma_window(t_flip - 0.18, t_flip)]
+    post = cam.get_luma_window(t_flip + 0.001, t_flip + 0.44)
+    if len(pre) < 2 or len(post) < 2:
+        return None
+    pre_dark = statistics.median(pre)
+    post_bright = max(l for _, l in post)
+    if post_bright - pre_dark < 12.0:
+        return None
+    thr = pre_dark + 0.45 * (post_bright - pre_dark)
+    for ts, luma in post:
+        if luma >= thr:
+            return (ts - t_flip) * 1000.0
+    return None
+
+
 def run_flash_test(
     cam_a: CameraReader,
     cam_b: CameraReader,
@@ -273,23 +349,8 @@ def run_flash_test(
             print("[Flash Test] Перервано користувачем.")
             return None
 
-        def detect_edge(cam: CameraReader) -> float | None:
-            pre = [l for _, l in cam.get_luma_window(t_flip - 0.18, t_flip)]
-            post = cam.get_luma_window(t_flip + 0.001, t_flip + 0.44)
-            if len(pre) < 2 or len(post) < 2:
-                return None
-            pre_dark = statistics.median(pre)
-            post_bright = max(l for _, l in post)
-            if post_bright - pre_dark < 12.0:
-                return None
-            thr = pre_dark + 0.45 * (post_bright - pre_dark)
-            for ts, luma in post:
-                if luma >= thr:
-                    return (ts - t_flip) * 1000.0
-            return None
-
-        la = detect_edge(cam_a)
-        lb = detect_edge(cam_b)
+        la = detect_flash_edge_ms(cam_a, t_flip)
+        lb = detect_flash_edge_ms(cam_b, t_flip)
         if la is None or lb is None:
             missed += 1
             print(f"  [{i:02d}/{flashes}] пропущено (слабкий перепад або затримка > 440 ms)")
@@ -308,14 +369,18 @@ def run_flash_test(
 
     report = {
         "cam_a": {
+            "source": cam_a.source,
             "index": cam_a.index,
+            "is_url": cam_a.is_url,
             "resolution": [cam_a.actual_width, cam_a.actual_height],
             "reported_fps": cam_a.reported_fps,
             "capture_stats": cam_a.get_fps_stats(window_sec=max(10.0, flashes * 1.1)),
             "display_to_opencv_latency_ms": summarize_series(lat_a_list),
         },
         "cam_b": {
+            "source": cam_b.source,
             "index": cam_b.index,
+            "is_url": cam_b.is_url,
             "resolution": [cam_b.actual_width, cam_b.actual_height],
             "reported_fps": cam_b.reported_fps,
             "capture_stats": cam_b.get_fps_stats(window_sec=max(10.0, flashes * 1.1)),
@@ -336,27 +401,27 @@ def run_flash_test(
     b_lat = report["cam_b"]["display_to_opencv_latency_ms"]
     print("\n=== ПІДСУМОК СИНХРОННОСТІ КАМЕР ===")
     print(f"Валідних спалахів : {len(diff_list)} / {flashes} (пропущено: {missed})")
-    print(f"Cam A (idx {cam_a.index}) : FPS={report['cam_a']['capture_stats']['effective_fps']} | lat p50={a_lat['p50']} ms (std={a_lat['std']} ms)")
-    print(f"Cam B (idx {cam_b.index}) : FPS={report['cam_b']['capture_stats']['effective_fps']} | lat p50={b_lat['p50']} ms (std={b_lat['std']} ms)")
+    print(f"Cam A ({cam_a.source}) : FPS={report['cam_a']['capture_stats']['effective_fps']} | lat p50={a_lat['p50']} ms (std={a_lat['std']} ms)")
+    print(f"Cam B ({cam_b.source}) : FPS={report['cam_b']['capture_stats']['effective_fps']} | lat p50={b_lat['p50']} ms (std={b_lat['std']} ms)")
     print(f"Зсув (Cam B - A)  : p50={rel['p50']:+} ms | mean={rel['mean']:+} ms | std={rel['std']} ms | p95-p05={rel['spread_p95_p05']} ms | range=[{rel['min']}, {rel['max']}] ms")
     print(f"Звіт збережено    : {report_path.resolve()}")
     return report
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Вимірювання затримки та розсинхрону між двома камерами через OpenCV.")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Вимірювання затримки та розсинхрону між двома камерами через OpenCV (індекси або HTTP/RTSP URL).")
     p.add_argument("--list", action="store_true", help="Показати доступні індекси камер і вийти.")
     p.add_argument("--max-index", type=int, default=7, help="Максимальний індекс для --list (default: 7).")
-    p.add_argument("--cam-a", type=int, default=0, help="Індекс камери A, наприклад вебкамера (default: 0).")
-    p.add_argument("--cam-b", type=int, default=1, help="Індекс камери B, наприклад телефон (default: 1).")
-    p.add_argument("--width", type=int, default=640, help="Бажана ширина кадру (default: 640).")
-    p.add_argument("--height", type=int, default=480, help="Бажана висота кадру (default: 480).")
-    p.add_argument("--fps", type=int, default=30, help="Бажаний FPS камер (default: 30).")
-    p.add_argument("--backend", choices=list(BACKENDS.keys()), default="dshow", help="OpenCV backend (default: dshow).")
+    p.add_argument("--cam-a", "--cam0", dest="cam_a", type=parse_camera_source, default=0, help="Джерело камери A: індекс OpenCV (0, 1) або URL потоку (http://..., rtsp://...) (default: 0).")
+    p.add_argument("--cam-b", "--cam1", dest="cam_b", type=parse_camera_source, default=1, help="Джерело камери B: індекс OpenCV (0, 1) або URL потоку (http://..., rtsp://...) (default: 1).")
+    p.add_argument("--width", type=int, default=640, help="Бажана ширина кадру для індексних камер (для URL ігнорується, default: 640).")
+    p.add_argument("--height", type=int, default=480, help="Бажана висота кадру для індексних камер (для URL ігнорується, default: 480).")
+    p.add_argument("--fps", type=int, default=30, help="Бажаний FPS для індексних камер (для URL ігнорується, default: 30).")
+    p.add_argument("--backend", choices=list(BACKENDS.keys()), default="dshow", help="OpenCV backend для індексних камер; URL завжди використовують FFmpeg (default: dshow).")
     p.add_argument("--flashes", type=int, default=25, help="Кількість спалахів у тесті [F] (default: 25).")
     p.add_argument("--fullscreen", action="store_true", help="Відкрити Sync Target на весь екран.")
     p.add_argument("--out-dir", type=Path, default=Path("./cam_sync_out"), help="Папка для звіту й скріншотів.")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main() -> None:
@@ -366,7 +431,7 @@ def main() -> None:
         return
 
     if args.cam_a == args.cam_b:
-        raise SystemExit("Помилка: --cam-a і --cam-b мають бути різними індексами.")
+        raise SystemExit("Помилка: --cam-a і --cam-b мають бути різними джерелами.")
 
     backend = BACKENDS[args.backend]
     cam_a = CameraReader(args.cam_a, args.width, args.height, args.fps, backend, "CamA")

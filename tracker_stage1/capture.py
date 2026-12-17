@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -207,9 +208,11 @@ class LatestFrameCapture:
         target_fps: int = 30,
         label: str = "cam",
         startup_timeout_s: float = 5.0,
+        on_frame: Callable[[TimestampedFrame], None] | None = None,
     ) -> None:
         self.source = parse_camera_source(source)
         self.label = label
+        self._on_frame = on_frame
         self._cap, first_frame, self.reported_fps = _open_capture_device(
             self.source,
             width,
@@ -230,6 +233,8 @@ class LatestFrameCapture:
             ts=time.perf_counter(),
             image=first_frame,
         )
+        if self._on_frame is not None:
+            self._on_frame(self._latest)
         self._new_frame_event.set()
 
         self._thread = threading.Thread(
@@ -249,11 +254,14 @@ class LatestFrameCapture:
                 continue
             with self._lock:
                 self._frame_seq += 1
-                self._latest = TimestampedFrame(
+                item = TimestampedFrame(
                     frame_id=self._frame_seq,
                     ts=ts,
                     image=frame,
                 )
+                self._latest = item
+            if self._on_frame is not None:
+                self._on_frame(item)
             self._new_frame_event.set()
 
     def wait_latest(self, timeout_s: float = 0.05) -> TimestampedFrame | None:
