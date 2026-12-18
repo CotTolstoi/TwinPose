@@ -9,6 +9,12 @@
 >   - **ROI foot-freeze bug when raising arms** (`tracker_stage2/roi_pose_tracker.py` patch is scheduled before the first live VR release).
 >   - **Live SteamVR / VRChat stress test** (without `--dry-run`) is still pending.
 
+## Demo
+
+![TwinPose Blender 3D Preview Demo](docs/media/twinpose_demo.gif)
+
+*Live 3D preview in Blender (`tools/blender_fbt_viewer.py`, `--dry-run`) showing optical leg raises, kicks, squats, and 360° turning from two synchronized Wi-Fi cameras.*
+
 ## Features
 
 - **PySide6 Desktop Launcher (`twinpose_launcher.py`)**: Configure Cam A & Cam B sources independently as **`IP (URL)`** (manual stream URL) or **`Standard (List)`** (dropdown populated by **Scan Local Cameras**), run Mono / Delay / Stereo calibration, inspect preflight checks, launch the Blender 3D viewer, and start tracking to SteamVR or Blender from a single window.
