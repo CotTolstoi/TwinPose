@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
@@ -10,6 +10,8 @@ freemocap_probe*/
 models/
 steamvr_backup/
 vr_emulator_staging/
+capamo0_2/
+twinpose_config.json
 *.bak
 calibration_backup_*.toml
 *.onnx
