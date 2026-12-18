@@ -25,7 +25,7 @@
 - **Python:** 3.12
 - **GPU:** NVIDIA GPU with CUDA / cuDNN runtime compatible with `onnxruntime-gpu`
 - **Cameras:** Two Android smartphones running [IP Webcam](https://play.google.com/store/apps/details?id=com.pas.webcam) (1280×720 MJPEG over Wi-Fi) or two USB webcams
-- **Python packages:** `PySide6`, `numpy`, `opencv-contrib-python`, `onnxruntime-gpu`, `rtmlib`, `python-osc`, `tomli` / `tomli-w` (or stdlib `tomllib` on Python 3.12)
+- **Python packages:** listed in `requirements.txt` (`PySide6`, `numpy`, `opencv-contrib-python`, `onnxruntime-gpu`, `rtmlib`, plus `pytest` for tests)
 - **Optional:**
   - **SteamVR** + **SlimeVR-OpenVR-Driver** (`\\.\pipe\SlimeVRDriver`) for VR tracker output
   - **Blender 3.6 – 5.x** for the real-time 3D preview (`tools/blender_fbt_viewer.py`)
@@ -35,7 +35,7 @@
 ### 1. Install Dependencies & Launch TwinPose UI
 
 ```powershell
-pip install PySide6 numpy opencv-contrib-python onnxruntime-gpu rtmlib python-osc tomli-w
+pip install -r requirements.txt
 python twinpose_launcher.py
 ```
 

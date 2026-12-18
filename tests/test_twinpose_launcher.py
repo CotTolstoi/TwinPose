@@ -142,6 +142,9 @@ def test_launcher_window_camera_type_switching(tmp_path: Path) -> None:
     assert win._cam_a_stack.currentIndex() == 0
     assert win._cam_b_stack.currentIndex() == 0
 
+    win._cam_a_edit.setText("cam_a_stream")
+    win._cam_b_edit.setText("cam_b_stream")
+
     # Switch Cam B to Standard (List) and select Camera 2
     win._cam_b_type_combo.setCurrentIndex(win._cam_b_type_combo.findData("local"))
     assert win._cam_b_stack.currentIndex() == 1
@@ -149,10 +152,10 @@ def test_launcher_window_camera_type_switching(tmp_path: Path) -> None:
 
     cfg = win._collect_config()
     assert cfg.cam_a_type == "ip"
-    assert cfg.cam_a == "http://192.168.0.199:8080/video"
+    assert cfg.cam_a == "cam_a_stream"
     assert cfg.cam_b_type == "local"
     assert cfg.cam_b == "2"
-    assert cfg.cam_b_ip == "http://192.168.0.49:8080/video"
+    assert cfg.cam_b_ip == "cam_b_stream"
 
     win.close()
     app.processEvents()

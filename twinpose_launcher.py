@@ -79,12 +79,12 @@ STEAMVR_MODES: tuple[str, ...] = (
 class LauncherConfig:
     """Persisted user configuration for TwinPose Launcher."""
 
-    cam_a: str = "http://192.168.0.199:8080/video"
-    cam_b: str = "http://192.168.0.49:8080/video"
+    cam_a: str = ""
+    cam_b: str = ""
     cam_a_type: str = "ip"
     cam_b_type: str = "ip"
-    cam_a_ip: str = "http://192.168.0.199:8080/video"
-    cam_b_ip: str = "http://192.168.0.49:8080/video"
+    cam_a_ip: str = ""
+    cam_b_ip: str = ""
     cam_a_local_index: int = 0
     cam_b_local_index: int = 1
     cam_a_rotate: str = "none"
@@ -603,7 +603,7 @@ class TwinPoseLauncher(QMainWindow):
             self._cam_b_type_combo.addItem(label, key)
 
         self._cam_a_edit = QLineEdit()
-        self._cam_a_edit.setPlaceholderText("http://192.168.0.199:8080/video")
+        self._cam_a_edit.setPlaceholderText("Enter Cam A IP Webcam stream URL")
         self._cam_a_local_combo = QComboBox()
         self._cam_a_stack = QStackedWidget()
         self._cam_a_stack.addWidget(self._cam_a_edit)
@@ -613,7 +613,7 @@ class TwinPoseLauncher(QMainWindow):
         self._cam_a_rot.addItems(ROTATION_CHOICES)
 
         self._cam_b_edit = QLineEdit()
-        self._cam_b_edit.setPlaceholderText("http://192.168.0.49:8080/video")
+        self._cam_b_edit.setPlaceholderText("Enter Cam B IP Webcam stream URL")
         self._cam_b_local_combo = QComboBox()
         self._cam_b_stack = QStackedWidget()
         self._cam_b_stack.addWidget(self._cam_b_edit)
