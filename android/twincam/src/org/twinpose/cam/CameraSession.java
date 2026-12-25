@@ -2,14 +2,18 @@ package org.twinpose.cam;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Rect;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
@@ -33,6 +37,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -40,7 +45,8 @@ import java.util.concurrent.TimeUnit;
 final class CameraSession {
     private static final int FRAME_MAGIC = 0x31435054; // "TPC1"
     private static final int HEADER_BYTES = 40;
-    private static final int MAX_QUEUED_FRAMES = 5;
+    /** Makes every second frame unused by later ones, so that it can be left out. The encoder then invents timestamps. */
+    private static final String DISPOSABLE_FRAMES = "vendor.mtk.ext.venc.smvr.feature-on";
 
     private static final class Packet {
         final byte[] bytes;
@@ -52,6 +58,7 @@ final class CameraSession {
         }
     }
 
+    private final Context context;
     private final CameraManager manager;
     private final OutputStream out;
     private final Runnable onBroken;
@@ -61,9 +68,13 @@ final class CameraSession {
     private final int fps;
     private final long periodNs;
     private final int bitrate;
+    private final int maxQueuedFrames;
+    private final CameraInfo.Mode mode;
+    private final BatchClock batchClock; // null when the encoder reports true capture times
+    private final CameraCharacteristics characteristics;
+    private final JSONObject settings = new JSONObject();
     private long exposureNs;
     private int iso;
-    private float focusDiopters;
 
     private final HandlerThread cameraThread = new HandlerThread("twincam-camera");
     private final HandlerThread codecThread = new HandlerThread("twincam-codec");
@@ -83,7 +94,9 @@ final class CameraSession {
     /** Exposure of recent frames by sensor timestamp in microseconds, the key the encoder reports back. */
     private final LongSparseArray<Long> exposures = new LongSparseArray<>();
 
-    CameraSession(Context context, OutputStream out, JSONObject cfg, Runnable onBroken) throws CameraAccessException {
+    CameraSession(Context context, OutputStream out, JSONObject cfg, Runnable onBroken)
+            throws CameraAccessException, IOException, JSONException {
+        this.context = context;
         this.manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
         this.out = out;
         this.onBroken = onBroken;
@@ -91,18 +104,37 @@ final class CameraSession {
         this.width = cfg.optInt("width", 1280);
         this.height = cfg.optInt("height", 720);
         this.fps = cfg.optInt("fps", 30);
+        this.characteristics = manager.getCameraCharacteristics(cameraId);
+        this.mode = CameraInfo.mode(characteristics, width, height, fps);
+        if (mode == null) {
+            throw new IOException("this camera cannot do " + fps + " FPS at " + width + "x" + height);
+        }
         long wanted = cfg.optLong("sync_period_us") * 1000L;
-        this.periodNs = wanted > 0 ? wanted : 1_000_000_000L / fps;
+        this.periodNs = wanted > 0 ? wanted : 1_000_000_000L / mode.sensorFps;
+        this.batchClock = mode.keepEvery > 1 ? new BatchClock(mode.batch, periodNs) : null;
         this.bitrate = cfg.optInt("bitrate", 8_000_000);
+        this.maxQueuedFrames = Math.max(5, fps / 6);
         applySettings(cfg);
     }
 
-    private void applySettings(JSONObject cfg) throws CameraAccessException {
-        CameraCharacteristics ch = manager.getCameraCharacteristics(cameraId);
-        exposureNs = clamp(ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
-                cfg.optLong("exposure_ns", exposureNs > 0 ? exposureNs : 10_000_000L));
-        iso = clamp(ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE), cfg.optInt("iso", iso > 0 ? iso : 1600));
-        focusDiopters = (float) cfg.optDouble("focus_distance", focusDiopters);
+    private synchronized void applySettings(JSONObject cfg) throws JSONException {
+        for (Iterator<String> it = cfg.keys(); it.hasNext(); ) {
+            String key = it.next();
+            if (!key.equals("cmd")) {
+                settings.put(key, cfg.get(key));
+            }
+        }
+        exposureNs = clamp(characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+                settings.optLong("exposure_ns", 10_000_000L));
+        // A longer exposure would lower the frame rate, and the PC takes such a frame for a phase shift.
+        exposureNs = Math.min(exposureNs, periodNs * 96 / 100);
+        iso = clamp(characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
+                settings.optInt("iso", 1600));
+    }
+
+    /** Settings in use, with exposure and ISO as limited by the camera. */
+    synchronized JSONObject currentSettings() throws JSONException {
+        return new JSONObject(settings.toString()).put("exposure_ns", exposureNs).put("iso", iso);
     }
 
     private static <T extends Comparable<? super T>> T clamp(Range<T> range, T value) {
@@ -115,9 +147,9 @@ final class CameraSession {
         cameraHandler = new Handler(cameraThread.getLooper());
         startEncoder();
         openCamera();
-        CameraCharacteristics ch = manager.getCameraCharacteristics(cameraId);
-        float[] focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        float[] focal = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         JSONObject hello = new JSONObject()
+                .put("protocol", StreamServer.PROTOCOL)
                 .put("model", Build.MODEL)
                 .put("codec", "h264")
                 .put("width", width)
@@ -125,7 +157,8 @@ final class CameraSession {
                 .put("fps", fps)
                 .put("exposure_ns", exposureNs)
                 .put("iso", iso)
-                .put("focal_length", focal != null && focal.length > 0 ? focal[0] : 0.0);
+                .put("focal_length", focal != null && focal.length > 0 ? focal[0] : 0.0)
+                .put("capabilities", CameraInfo.describe(context, cameraId));
         out.write((hello + "\n").getBytes(StandardCharsets.UTF_8));
         new Thread(this::sendLoop, "twincam-send").start();
     }
@@ -133,17 +166,23 @@ final class CameraSession {
     private void startEncoder() throws IOException {
         MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+        f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * mode.keepEvery);
         f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-        f.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, mode.sensorFps);
         f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         f.setInteger(MediaFormat.KEY_PRIORITY, 0);
         f.setInteger(MediaFormat.KEY_LATENCY, 1);
-        f.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
+        f.setInteger(MediaFormat.KEY_OPERATING_RATE, Math.max(120, mode.sensorFps));
         if (Build.VERSION.SDK_INT >= 29) {
             f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         }
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        if (mode.keepEvery > 1) {
+            if (Build.VERSION.SDK_INT < 31 || !codec.getSupportedVendorParameters().contains(DISPOSABLE_FRAMES)) {
+                throw new IOException("this phone can only do " + mode.sensorFps + " FPS, not " + fps);
+            }
+            f.setInteger(DISPOSABLE_FRAMES, 1);
+        }
         codec.setCallback(new EncoderCallback(), new Handler(codecThread.getLooper()));
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         surface = codec.createInputSurface();
@@ -158,7 +197,7 @@ final class CameraSession {
             public void onOpened(CameraDevice d) {
                 device = d;
                 try {
-                    d.createCaptureSession(Collections.singletonList(surface), new CameraCaptureSession.StateCallback() {
+                    createSession(d, new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession s) {
                             session = s;
@@ -174,7 +213,7 @@ final class CameraSession {
                         public void onConfigureFailed(CameraCaptureSession s) {
                             ready.completeExceptionally(new IOException("camera session was rejected"));
                         }
-                    }, cameraHandler);
+                    });
                 } catch (CameraAccessException e) {
                     ready.completeExceptionally(e);
                 }
@@ -195,6 +234,20 @@ final class CameraSession {
         ready.get(6, TimeUnit.SECONDS);
     }
 
+    private void createSession(CameraDevice d, CameraCaptureSession.StateCallback cb) throws CameraAccessException {
+        if (mode.fast == CameraInfo.FastMode.CONSTRAINED) {
+            d.createConstrainedHighSpeedCaptureSession(Collections.singletonList(surface), cb, cameraHandler);
+        } else if (mode.fast != CameraInfo.FastMode.NONE && Build.VERSION.SDK_INT >= 28) {
+            // The sensor mode is chosen while the session is configured, so it has to know the settings already.
+            SessionConfiguration config = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                    Collections.singletonList(new OutputConfiguration(surface)), r -> cameraHandler.post(r), cb);
+            config.setSessionParameters(request(periodNs, exposureNs, iso));
+            d.createCaptureSession(config);
+        } else {
+            d.createCaptureSession(Collections.singletonList(surface), cb, cameraHandler);
+        }
+    }
+
     private CaptureRequest request(long frameDurationNs, long exposure, int sensitivity) throws CameraAccessException {
         CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
         b.addTarget(surface);
@@ -204,18 +257,51 @@ final class CameraSession {
         b.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity);
         b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs);
         b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters);
-        b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, (float) settings.optDouble("focus_distance", 0.3));
+        b.set(CaptureRequest.CONTROL_AWB_MODE,
+                settings.optInt("white_balance", CaptureRequest.CONTROL_AWB_MODE_AUTO));
+        b.set(CaptureRequest.CONTROL_AWB_LOCK, settings.optInt("white_balance_lock") != 0);
+        b.set(CaptureRequest.FLASH_MODE, settings.optInt("torch") != 0
+                ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+        b.set(CaptureRequest.SCALER_CROP_REGION, cropRegion());
         // Stabilisation would shift the picture against the calibration.
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
-        b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
-        b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+        b.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                settings.optInt("noise_reduction", CaptureRequest.NOISE_REDUCTION_MODE_FAST));
+        b.set(CaptureRequest.EDGE_MODE, settings.optInt("sharpening", CaptureRequest.EDGE_MODE_FAST));
+        if (mode.fast != CameraInfo.FastMode.NONE) {
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(mode.sensorFps, mode.sensorFps));
+        }
+        if (mode.fast == CameraInfo.FastMode.MEDIATEK && Build.VERSION.SDK_INT >= 29) {
+            b.set(new CaptureRequest.Key<>("com.mediatek.smvrfeature.smvrMode", int[].class),
+                    new int[] {mode.sensorFps, mode.batch});
+        }
         return b.build();
     }
 
+    /** Digital zoom. Most phones only crop around the centre and ignore the pan. */
+    private Rect cropRegion() {
+        Rect full = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        Float max = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+        double zoom = Math.max(1.0, Math.min(settings.optDouble("zoom", 1.0), max == null ? 1.0 : max));
+        int w = (int) (full.width() / zoom);
+        int h = (int) (full.height() / zoom);
+        double panX = Math.max(-1.0, Math.min(1.0, settings.optDouble("pan_x", 0.0)));
+        double panY = Math.max(-1.0, Math.min(1.0, settings.optDouble("pan_y", 0.0)));
+        int left = (int) ((full.width() - w) * (panX + 1.0) / 2.0);
+        int top = (int) ((full.height() - h) * (panY + 1.0) / 2.0);
+        return new Rect(left, top, left + w, top + h);
+    }
+
     private void repeat() throws CameraAccessException {
-        session.setRepeatingRequest(request(periodNs, exposureNs, iso), resultListener, cameraHandler);
+        CaptureRequest r = request(periodNs, exposureNs, iso);
+        if (mode.fast == CameraInfo.FastMode.CONSTRAINED) {
+            session.setRepeatingBurst(((CameraConstrainedHighSpeedCaptureSession) session).createHighSpeedRequestList(r),
+                    resultListener, cameraHandler);
+        } else {
+            session.setRepeatingRequest(r, resultListener, cameraHandler);
+        }
     }
 
     private final CameraCaptureSession.CaptureCallback resultListener = new CameraCaptureSession.CaptureCallback() {
@@ -225,10 +311,13 @@ final class CameraSession {
             Long exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
             rollingShutterNs = skew == null ? 0 : skew;
+            if (batchClock != null && timestamp != null) {
+                batchClock.onBatch(timestamp, System.nanoTime());
+            }
             if (timestamp != null && exposure != null) {
                 synchronized (exposures) {
                     exposures.put(timestamp / 1000L, exposure);
-                    while (exposures.size() > 32) {
+                    while (exposures.size() > 128) {
                         exposures.removeAt(0);
                     }
                 }
@@ -250,9 +339,17 @@ final class CameraSession {
                 switch (cmd.optString("cmd")) {
                     case "set":
                         applySettings(cmd);
+                        if (cmd.has("bitrate")) {
+                            Bundle b = new Bundle();
+                            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, cmd.optInt("bitrate") * mode.keepEvery);
+                            codec.setParameters(b);
+                        }
                         repeat();
                         break;
                     case "shift":
+                        if (mode.fast != CameraInfo.FastMode.NONE) {
+                            break; // frames are close enough together without phase control
+                        }
                         long nativePeriod = cmd.optLong("period_ns", periodNs);
                         long exposure = nativePeriod + Math.max(0, Math.min(nativePeriod, cmd.optLong("ns")));
                         int sensitivity = (int) Math.max(100, iso * exposureNs / exposure);
@@ -264,7 +361,7 @@ final class CameraSession {
                     default:
                         Log.w(StreamServer.TAG, "unknown command " + cmd);
                 }
-            } catch (CameraAccessException | IllegalStateException e) {
+            } catch (CameraAccessException | JSONException | IllegalStateException e) {
                 Log.w(StreamServer.TAG, "command failed", e);
             }
         });
@@ -320,6 +417,14 @@ final class CameraSession {
         byte[] prefix = key ? codecConfig : new byte[0];
         int size = prefix.length + info.size;
         long now = System.nanoTime();
+        long captured = info.presentationTimeUs * 1000L;
+        if (batchClock != null) {
+            long time = batchClock.next(now);
+            if (time == 0 || !key && isDisposable(data)) {
+                return;
+            }
+            captured = time;
+        }
         ByteBuffer b = ByteBuffer.allocate(HEADER_BYTES + size).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(FRAME_MAGIC);
         b.put((byte) (key ? 1 : 0));
@@ -327,8 +432,8 @@ final class CameraSession {
         b.putShort((short) 0);
         b.putInt(seq++);
         b.putInt(size);
-        long exposure = exposureOf(info.presentationTimeUs);
-        b.putLong(toMonotonic(info.presentationTimeUs * 1000L, now) + exposure / 2);
+        long exposure = exposureOf(captured / 1000L);
+        b.putLong(toMonotonic(captured, now) + exposure / 2);
         b.putLong(now);
         b.putInt((int) (exposure / 1000));
         b.putInt((int) (rollingShutterNs / 1000));
@@ -336,7 +441,7 @@ final class CameraSession {
         b.put(data);
 
         synchronized (queue) {
-            if (queue.size() >= MAX_QUEUED_FRAMES) {
+            if (queue.size() >= maxQueuedFrames) {
                 // Wi-Fi stalled: old frames are useless, restart from a fresh key frame.
                 dropped += queue.size();
                 queue.clear();
@@ -351,6 +456,20 @@ final class CameraSession {
             queue.add(new Packet(b.array(), key));
             queue.notifyAll();
         }
+    }
+
+    /** True for an H.264 picture that no other picture refers to (nal_ref_idc is 0). Leaves the buffer untouched. */
+    private static boolean isDisposable(ByteBuffer data) {
+        for (int i = data.position(); i + 3 < data.limit(); i++) {
+            if (data.get(i) == 0 && data.get(i + 1) == 0 && data.get(i + 2) == 1) {
+                int header = data.get(i + 3);
+                int type = header & 0x1f;
+                if (type == 1 || type == 5) {
+                    return (header >> 5 & 3) == 0;
+                }
+            }
+        }
+        return false;
     }
 
     private long exposureOf(long timestampUs) {

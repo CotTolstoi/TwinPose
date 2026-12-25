@@ -29,6 +29,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true); // the PC can open the app over USB while the phone sleeps
+            setTurnScreenOn(true);
+        }
         text = new TextView(this);
         text.setBackgroundColor(Color.BLACK);
         text.setTextColor(Color.LTGRAY);
@@ -85,7 +89,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showStatus(String status) {
-        runOnUiThread(() -> text.setText("TwinCam\n\ntwincam://" + localAddress() + ":" + PORT + "\n\n" + status));
+        runOnUiThread(() -> text.setText("TwinCam\n\ntwincam://" + localAddress() + ":" + PORT + "\nUSB: twincam://usb\n\n" + status));
     }
 
     private static String localAddress() {

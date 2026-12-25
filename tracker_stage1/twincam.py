@@ -1,11 +1,16 @@
 """PC client for the TwinCam Android app: H.264 over TCP with capture times expressed in the PC clock.
 
-Source format: twincam://HOST[:PORT][?exposure_ns=10000000&iso=3200&focus_distance=0.3&bitrate=8000000]
+Source formats:
+    twincam://HOST[:PORT][?exposure_ns=10000000&iso=3200&focus_distance=0.3&...]   Wi-Fi
+    twincam://usb[/SERIAL][?...]                                                   USB cable, needs USB debugging
+All options are the keys of DEFAULT_CONFIG; twincam_control.py builds such a URL from sliders and a live picture.
 
 Unlike an MJPEG stream, every frame carries the moment it was exposed. The phone clock is mapped to
-time.perf_counter() with UDP pings, so stereo pairing does not depend on network delay. With sync_period_us set to
+time.perf_counter() with pings (UDP, or TCP over USB), so stereo pairing does not depend on network delay. With sync_period_us set to
 the same value for two phones, both are steered onto one time grid and expose at (almost) the same moment; this only
 works when both sensors can run at that frame period.
+
+fps above 30 uses the fastest mode the phone offers for that size; the phone answers with an error if it has none.
 """
 
 from __future__ import annotations
@@ -18,14 +23,17 @@ import threading
 import time
 from collections import deque
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import cv2
 import numpy as np
 
+from . import twincam_usb
+
 TWINCAM_SCHEME = "twincam"
 DEFAULT_PORT = 8090
-DEFAULT_CONFIG: dict[str, int | float] = {
+USB_HOST = "usb"
+DEFAULT_CONFIG: dict[str, int | float | str] = {
     "width": 1280,
     "height": 720,
     "fps": 30,
@@ -34,6 +42,16 @@ DEFAULT_CONFIG: dict[str, int | float] = {
     "iso": 3200,
     "focus_distance": 0.30,
     "sync_period_us": 0,
+    "camera_id": "0",
+    "zoom": 1.0,
+    "pan_x": 0.0,
+    "pan_y": 0.0,
+    # The remaining values are Android's CONTROL_AWB_MODE, NOISE_REDUCTION_MODE and EDGE_MODE numbers.
+    "white_balance": 1,
+    "white_balance_lock": 0,
+    "noise_reduction": 1,
+    "sharpening": 1,
+    "torch": 0,
 }
 
 _FRAME_MAGIC = 0x31435054
@@ -43,11 +61,15 @@ _HEADER = struct.Struct("<IBBHIIqqII")
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
+def default_bitrate(fps: int) -> int:
+    return int(DEFAULT_CONFIG["bitrate"]) * (2 if fps > 30 else 1)
+
+
 def is_twincam_url(source: object) -> bool:
     return isinstance(source, str) and source.lower().startswith(f"{TWINCAM_SCHEME}://")
 
 
-def parse_twincam_url(url: str) -> tuple[str, int, dict[str, int | float]]:
+def parse_twincam_url(url: str) -> tuple[str, int, dict[str, int | float | str]]:
     """Split a twincam:// URL into host, port and the camera settings sent to the phone."""
     parts = urlsplit(url)
     if parts.scheme.lower() != TWINCAM_SCHEME or not parts.hostname:
@@ -56,15 +78,115 @@ def parse_twincam_url(url: str) -> tuple[str, int, dict[str, int | float]]:
     for key, value in parse_qsl(parts.query, keep_blank_values=True):
         if key not in config:
             raise ValueError(f"Unknown TwinCam option {key!r}; expected one of {sorted(config)}")
-        config[key] = float(value) if key == "focus_distance" else int(value)
+        config[key] = type(config[key])(value)
+    if config["fps"] <= 0:
+        raise ValueError("TwinCam option 'fps' must be positive")
+    if config["fps"] > 30:
+        if config["sync_period_us"]:
+            raise ValueError("TwinCam option 'sync_period_us' only works up to 30 FPS")
+        if "bitrate" not in dict(parse_qsl(parts.query)):
+            config["bitrate"] = default_bitrate(int(config["fps"]))
     return parts.hostname, parts.port or DEFAULT_PORT, config
+
+
+def build_twincam_url(address: str, config: dict[str, Any]) -> str:
+    """URL for an address such as "192.168.1.5:8090" or "usb/SERIAL"; only settings that differ from the defaults."""
+    options = {k: v for k, v in config.items() if k in DEFAULT_CONFIG and v != DEFAULT_CONFIG[k]}
+    if int(config.get("fps", 30)) > 30 and "bitrate" in config:
+        options["bitrate"] = config["bitrate"]  # its default depends on the frame rate
+    return f"{TWINCAM_SCHEME}://{address}" + (f"?{urlencode(options)}" if options else "")
+
+
+def usb_serial(url: str) -> str | None:
+    """Serial number of a USB source, "" for "the only phone connected", None for a network source."""
+    parts = urlsplit(url)
+    return parts.path.strip("/") if parts.hostname == USB_HOST else None
+
+
+class Endpoint:
+    """Where a source can be reached right now. A USB tunnel is made on demand and survives replugging the phone."""
+
+    def __init__(self, url: str) -> None:
+        self.host, self.port, _ = parse_twincam_url(url)
+        self.serial = usb_serial(url)
+
+    @property
+    def is_usb(self) -> bool:
+        return self.serial is not None
+
+    def address(self) -> tuple[str, int]:
+        if self.serial is None:
+            return self.host, self.port
+        self.serial = twincam_usb.select_device(self.serial)
+        return "127.0.0.1", twincam_usb.forward(self.serial, self.port)
+
+    def open(self, timeout_s: float, request: dict[str, Any]) -> tuple[socket.socket, dict[str, Any]]:
+        """Connect, send the first line and return the socket with the phone's JSON answer."""
+        try:
+            return self._open(timeout_s, request)
+        except ConnectionError:
+            if not self.is_usb:
+                raise
+        # The tunnel accepts connections even when the app is not running.
+        twincam_usb.start_app(str(self.serial))
+        deadline = time.perf_counter() + 6.0
+        while True:
+            time.sleep(0.4)
+            try:
+                return self._open(timeout_s, request)
+            except ConnectionError:
+                if time.perf_counter() > deadline:
+                    raise
+
+    def _open(self, timeout_s: float, request: dict[str, Any]) -> tuple[socket.socket, dict[str, Any]]:
+        sock = socket.create_connection(self.address(), timeout=timeout_s)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            return sock, read_json_line(sock)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def read_json_line(sock: socket.socket) -> dict[str, Any]:
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        chunk = sock.recv(1)  # what follows may be binary data for another reader
+        if not chunk or len(line) > 65536:
+            raise ConnectionError("TwinCam closed the connection")
+        line += chunk
+    answer = json.loads(line)
+    if "error" in answer:
+        raise RuntimeError(f"TwinCam: {answer['error']}")
+    return answer
+
+
+class TwinCamControl:
+    """Second connection that changes settings and reads the phone's status, also while the tracker is streaming."""
+
+    def __init__(self, url: str, timeout_s: float = 4.0, camera_id: str = "0") -> None:
+        self._sock, self.status = Endpoint(url).open(
+            timeout_s, {"role": "control", "describe": 1, "camera_id": camera_id}
+        )
+        if self.status.get("role") != "control":  # version 1 takes this connection for a video stream
+            self.close()
+            raise RuntimeError("TwinCam on this phone is too old; install it again with android/twincam/build.ps1")
+
+    def request(self, **values: Any) -> dict[str, Any]:
+        self._sock.sendall((json.dumps(values) + "\n").encode("utf-8"))
+        self.status = read_json_line(self._sock)
+        return self.status
+
+    def close(self) -> None:
+        self._sock.close()
 
 
 class ClockSync:
     """Maps the phone's monotonic clock to time.perf_counter() using the lowest-latency recent ping."""
 
-    def __init__(self, host: str, port: int, window_s: float = 10.0) -> None:
-        self._addr = (host, port)
+    def __init__(self, endpoint: Endpoint, window_s: float = 10.0) -> None:
+        self._endpoint = endpoint
         self._window_s = window_s
         self._samples: deque[tuple[float, int, int]] = deque()  # (pc time, rtt ns, phone - pc offset ns)
         self._lock = threading.Lock()
@@ -108,25 +230,51 @@ class ClockSync:
         return None if best is None else (phone_ns - best[2]) * 1e-9
 
     def _loop(self) -> None:
+        if self._endpoint.is_usb:
+            while not self._stop.is_set():
+                try:
+                    with socket.create_connection(self._endpoint.address(), timeout=2.0) as sock:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.sendall(b'{"role": "clock"}\n')
+                        self._ping(sock, None)
+                except (OSError, twincam_usb.UsbError):
+                    self._stop.wait(0.5)  # the app is starting or the cable is unplugged
+            return
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(0.15)
-            count = 0
-            while not self._stop.is_set():
-                count += 1
-                sent = time.perf_counter_ns()
-                try:
-                    sock.sendto(struct.pack("<IIq", _PING_MAGIC, count, sent), self._addr)
-                    while True:
-                        data, _ = sock.recvfrom(64)
-                        received = time.perf_counter_ns()
-                        if len(data) == 24:
-                            magic, seq, echoed, phone_ns = struct.unpack("<IIqq", data)
-                            if magic == _PING_MAGIC and seq == count:
-                                self.add_sample(echoed, phone_ns, received)
-                                break
-                except OSError:
-                    pass  # lost ping or the phone is unreachable; keep trying
-                self._stop.wait(0.01 if count < 20 else 0.2)
+            self._ping(sock, self._endpoint.address())
+
+    def _ping(self, sock: socket.socket, udp_address: tuple[str, int] | None) -> None:
+        count = 0
+        while not self._stop.is_set():
+            count += 1
+            sent = time.perf_counter_ns()
+            ping = struct.pack("<IIq", _PING_MAGIC, count, sent)
+            try:
+                if udp_address is None:
+                    sock.sendall(ping)
+                else:
+                    sock.sendto(ping, udp_address)
+                while True:
+                    data = b""
+                    while len(data) < 24:
+                        chunk = sock.recv(24 - len(data) if udp_address is None else 64)
+                        if not chunk:
+                            raise ConnectionError("TwinCam closed the clock connection")
+                        data += chunk
+                        if udp_address is not None:
+                            break
+                    received = time.perf_counter_ns()
+                    if len(data) == 24:
+                        magic, seq, echoed, phone_ns = struct.unpack("<IIqq", data)
+                        if magic == _PING_MAGIC and seq == count:
+                            self.add_sample(echoed, phone_ns, received)
+                            break
+            except OSError:
+                if udp_address is None:
+                    raise
+                # A lost ping, or the phone is unreachable; keep trying.
+            self._stop.wait(0.01 if count < 20 else 0.2)
 
 
 def phase_shift_ns(capture_times_s: list[float], period_s: float, tolerance_s: float) -> int:
@@ -143,8 +291,10 @@ def phase_shift_ns(capture_times_s: list[float], period_s: float, tolerance_s: f
 class TwinCamCapture:
     """cv2.VideoCapture-like reader; last_frame_ts is the mid-exposure time in time.perf_counter() seconds."""
 
-    def __init__(self, url: str, connect_timeout_s: float = 8.0) -> None:
+    def __init__(self, url: str, connect_timeout_s: float = 8.0, reconnect: bool = True) -> None:
         self.host, self.port, self.config = parse_twincam_url(url)
+        self._endpoint = Endpoint(url)
+        self._reconnect = reconnect
         self._connect_timeout_s = connect_timeout_s
         self._sync_period_s = float(self.config["sync_period_us"]) * 1e-6
         self._sock: socket.socket | None = None
@@ -161,13 +311,9 @@ class TwinCamCapture:
         self.phase_shifts = 0
         self.exposure_ms = math.nan
         self.rolling_shutter_ms = math.nan
-        self.clock = ClockSync(self.host, self.port)
+        self.clock = ClockSync(self._endpoint)
+        self._connect()
         self.clock.start()
-        try:
-            self._connect()
-        except BaseException:
-            self.clock.close()
-            raise
         deadline = time.perf_counter() + 1.0
         while not self.clock.ready and time.perf_counter() < deadline:
             time.sleep(0.01)
@@ -176,22 +322,7 @@ class TwinCamCapture:
         import av  # optional dependency, only needed for TwinCam sources
 
         self._disconnect()
-        sock = socket.create_connection((self.host, self.port), timeout=self._connect_timeout_s)
-        try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.sendall((json.dumps(self.config) + "\n").encode("utf-8"))
-            line = bytearray()
-            while not line.endswith(b"\n"):
-                chunk = sock.recv(1)
-                if not chunk or len(line) > 4096:
-                    raise ConnectionError(f"TwinCam at {self.host}:{self.port} closed the connection")
-                line += chunk
-            self.hello = json.loads(line)
-            if "error" in self.hello:
-                raise RuntimeError(f"TwinCam at {self.host}:{self.port}: {self.hello['error']}")
-        except BaseException:
-            sock.close()
-            raise
+        sock, self.hello = self._endpoint.open(self._connect_timeout_s, self.config)
         sock.settimeout(2.0)
         self._sock = sock
         self._decoder = av.CodecContext.create("h264", "r")
@@ -217,7 +348,7 @@ class TwinCamCapture:
             got += n
         return data
 
-    def send_command(self, cmd: str, **values: int | float) -> None:
+    def send_command(self, cmd: str, **values: int | float | str) -> None:
         if self._sock is not None:
             self._sock.sendall((json.dumps({"cmd": cmd, **values}) + "\n").encode("utf-8"))
 
@@ -242,6 +373,8 @@ class TwinCamCapture:
             return False, None
         try:
             if self._sock is None:
+                if not self._reconnect:
+                    return False, None
                 self._connect()
             while True:
                 frame = self._read_packet()
@@ -249,7 +382,7 @@ class TwinCamCapture:
                     return True, frame
         except (OSError, RuntimeError, ValueError):
             self._disconnect()
-            if not self._released:
+            if not self._released and self._reconnect:
                 time.sleep(0.3)
             return False, None
 
@@ -274,6 +407,9 @@ class TwinCamCapture:
             return None  # an over-exposed frame only exists to shift the camera phase
         image = frames[-1].to_ndarray(format="bgr24")
         now = time.perf_counter()
+        # Rows are read out one after another. Use the middle row's time: the readout takes 7 ms on one phone and
+        # 31 ms on another, so first-row times of two cameras would not describe the same moment.
+        capture_ns += skew_us * 500
         ts = self.clock.to_pc_seconds(capture_ns)
         # Before the first ping (or if UDP is blocked) fall back to arrival time, like an ordinary network camera.
         self.last_frame_ts = now if ts is None else min(ts, now)
@@ -309,6 +445,9 @@ __all__ = [
     "ClockSync",
     "DEFAULT_CONFIG",
     "TwinCamCapture",
+    "TwinCamControl",
+    "build_twincam_url",
+    "default_bitrate",
     "is_twincam_url",
     "parse_twincam_url",
     "phase_shift_ns",

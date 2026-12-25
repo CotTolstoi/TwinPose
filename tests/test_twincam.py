@@ -15,10 +15,23 @@ import pytest
 
 from tracker_stage1.calibration import parse_camera_source
 from tracker_stage1.capture import LatestFrameCapture
-from tracker_stage1.twincam import DEFAULT_PORT, ClockSync, parse_twincam_url, phase_shift_ns
+from tracker_stage1 import twincam_usb
+from tracker_stage1.twincam import (
+    DEFAULT_CONFIG,
+    DEFAULT_PORT,
+    ClockSync,
+    Endpoint,
+    TwinCamCapture,
+    TwinCamControl,
+    build_twincam_url,
+    parse_twincam_url,
+    phase_shift_ns,
+    usb_serial,
+)
 from tracker_stage2.sync_engine import KeypointTimeAligner
 
 PHONE_CLOCK_AHEAD_NS = 5_000_000_000_123
+READOUT_US = 8_000
 
 
 def test_url_parsing_and_validation() -> None:
@@ -30,8 +43,54 @@ def test_url_parsing_and_validation() -> None:
             parse_camera_source(bad)
 
 
+def test_high_frame_rate_options() -> None:
+    assert parse_twincam_url("twincam://10.0.0.2")[2]["bitrate"] == 8_000_000
+    fast = parse_twincam_url("twincam://10.0.0.2?fps=120")[2]
+    assert (fast["fps"], fast["bitrate"]) == (120, 16_000_000)
+    assert parse_twincam_url("twincam://10.0.0.2?fps=120&bitrate=5000000")[2]["bitrate"] == 5_000_000
+    for bad in ("fps=0", "fps=120&sync_period_us=33782"):
+        with pytest.raises(ValueError):
+            parse_twincam_url(f"twincam://10.0.0.2?{bad}")
+
+
+def test_built_url_gives_the_same_settings_back() -> None:
+    config = {**DEFAULT_CONFIG, "fps": 60, "bitrate": 8_000_000, "zoom": 1.5, "camera_id": "2", "torch": 1}
+    url = build_twincam_url("usb/AbC123", config)
+    assert usb_serial(url) == "AbC123"  # serial numbers are case-sensitive
+    assert parse_twincam_url(url)[2] == config
+    assert build_twincam_url("10.0.0.2", dict(DEFAULT_CONFIG)) == "twincam://10.0.0.2"
+    assert usb_serial("twincam://usb?iso=400") == ""
+    assert usb_serial("twincam://10.0.0.2") is None
+
+
+def test_usb_device_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    listing = "List of devices attached\nAAA device product:x model:Note_8 device:y\n{}\n"
+    monkeypatch.setattr(twincam_usb, "_adb", lambda *a: listing.format("BBB unauthorized usb:1"))
+    assert twincam_usb.list_devices() == [("AAA", "device", "Note 8"), ("BBB", "unauthorized", "BBB")]
+    assert twincam_usb.select_device() == "AAA"
+    for serial in ("BBB", "CCC"):
+        with pytest.raises(twincam_usb.UsbError):
+            twincam_usb.select_device(serial)
+    monkeypatch.setattr(twincam_usb, "_adb", lambda *a: listing.format("BBB device"))
+    with pytest.raises(twincam_usb.UsbError, match="several"):
+        twincam_usb.select_device()
+
+
+def test_usb_tunnel_is_reused(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def adb(*args: str) -> str:
+        calls.append(args)
+        return "AAA tcp:5000 tcp:8090\nBBB tcp:5001 tcp:1\n" if "--list" in args else "6000\n"
+
+    monkeypatch.setattr(twincam_usb, "_adb", adb)
+    assert twincam_usb.forward("AAA", 8090) == 5000
+    assert twincam_usb.forward("BBB", 8090) == 6000
+    assert calls[-1] == ("-s", "BBB", "forward", "tcp:0", "tcp:8090")
+
+
 def test_clock_sync_prefers_the_fastest_ping() -> None:
-    clock = ClockSync("127.0.0.1", 1)
+    clock = ClockSync(Endpoint("twincam://127.0.0.1:1"))
     assert clock.to_pc_seconds(0) is None
     offset = 777_000_000
     clock.add_sample(1_000_000_000, 1_060_000_000 + offset, 1_080_000_000)  # slow and asymmetric
@@ -63,13 +122,20 @@ def test_keypoint_aligner_moves_joints_to_the_other_exposure_time() -> None:
 
 class _FakePhone:
     def __init__(self, frames: int = 40) -> None:
-        self.tcp = socket.create_server(("127.0.0.1", 0))
-        self.port = self.tcp.getsockname()[1]
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", self.port))
+        while True:  # Windows reserves some UDP ports, so the number has to be free for both protocols
+            self.tcp = socket.create_server(("127.0.0.1", 0))
+            self.port = self.tcp.getsockname()[1]
+            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.udp.bind(("127.0.0.1", self.port))
+                break
+            except OSError:
+                self.tcp.close()
+                self.udp.close()
         self.frames = frames
         self.config: dict[str, object] = {}
         self.capture_times: list[float] = []
+        self.commands: list[dict[str, object]] = []
         threading.Thread(target=self._pings, daemon=True).start()
         threading.Thread(target=self._stream, daemon=True).start()
 
@@ -81,12 +147,56 @@ class _FakePhone:
                 return
             self.udp.sendto(data + struct.pack("<q", time.perf_counter_ns() + PHONE_CLOCK_AHEAD_NS), addr)
 
+    @staticmethod
+    def _line(conn: socket.socket) -> bytes:
+        line = b""
+        while not line.endswith(b"\n"):
+            chunk = conn.recv(1)
+            if not chunk:
+                raise ConnectionError
+            line += chunk
+        return line
+
+    def _accept_more(self) -> None:
+        while True:
+            try:
+                conn, _ = self.tcp.accept()
+                request = json.loads(self._line(conn))
+            except OSError:
+                return
+            threading.Thread(target=getattr(self, f"_{request['role']}"), args=(conn, request), daemon=True).start()
+
+    def _clock(self, conn: socket.socket, _request: dict) -> None:
+        with conn:
+            while len(data := conn.recv(16)) == 16:
+                conn.sendall(data + struct.pack("<q", time.perf_counter_ns() + PHONE_CLOCK_AHEAD_NS))
+
+    def _control(self, conn: socket.socket, request: dict) -> None:
+        with conn:
+            while True:
+                self.commands.append(request)
+                conn.sendall(b'{"role": "control", "streaming": true}\n')
+                try:
+                    request = json.loads(self._line(conn))
+                except ConnectionError:
+                    return
+
     def _stream(self) -> None:
         import av
 
-        conn, _ = self.tcp.accept()
+        while True:
+            try:
+                conn, _ = self.tcp.accept()
+            except OSError:
+                return
+            request = json.loads(self._line(conn))
+            role = request.get("role", "stream")
+            if role == "stream":
+                break
+            threading.Thread(target=getattr(self, f"_{role}"), args=(conn, request), daemon=True).start()
         with conn:
-            self.config = json.loads(conn.makefile("rb").readline())
+            self.config = request
+            threading.Thread(target=self._accept_more, daemon=True).start()
             conn.sendall(b'{"model": "fake"}\n')
             enc = av.CodecContext.create("libx264", "w")
             enc.width, enc.height, enc.pix_fmt = 320, 240, "yuv420p"
@@ -103,7 +213,7 @@ class _FakePhone:
                 stamp = int(captured * 1e9) + PHONE_CLOCK_AHEAD_NS
                 exposure_us = 40_000 if i == 5 else 10_000  # frame 5 is a phase-shift frame
                 header = struct.pack(
-                    "<IBBHIIqqII", 0x31435054, i == 0, 0, 0, i, len(payload), stamp, stamp + 50_000_000, exposure_us, 0
+                    "<IBBHIIqqII", 0x31435054, i == 0, 0, 0, i, len(payload), stamp, stamp + 50_000_000, exposure_us, READOUT_US
                 )
                 try:
                     conn.sendall(header + payload)
@@ -133,7 +243,42 @@ def test_stream_delivers_frames_with_capture_times_in_the_pc_clock() -> None:
         phone.close()
     assert phone.config["iso"] == 500
     assert len(got) == phone.frames - 1  # every frame except the phase-shift one, with no decoder delay
-    expected = [t for i, t in enumerate(phone.capture_times) if i != 5]
+    middle_row_s = READOUT_US * 0.5e-6
+    expected = [t + middle_row_s for i, t in enumerate(phone.capture_times) if i != 5]
     np.testing.assert_allclose([f.ts for f in got], expected, atol=0.002)
     assert got[-1].image.mean() == pytest.approx(40 + 4 * (phone.frames - 1), abs=4)
     assert not math.isnan(cap._cap.last_latency_ms)
+
+
+def test_usb_source_uses_the_tunnel_for_video_and_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("av")
+    phone = _FakePhone()
+    phone.udp.close()  # adb cannot carry UDP
+    monkeypatch.setattr(twincam_usb, "select_device", lambda serial: serial or "AAA")
+    monkeypatch.setattr(twincam_usb, "forward", lambda serial, port: phone.port)
+    cap = TwinCamCapture("twincam://usb/AAA", reconnect=False)
+    try:
+        times = []
+        while len(times) < 20:
+            ok, _ = cap.read()
+            assert ok
+            times.append(cap.last_frame_ts)
+    finally:
+        cap.release()
+        phone.close()
+    middle_row_s = READOUT_US * 0.5e-6
+    expected = [t + middle_row_s for i, t in enumerate(phone.capture_times) if i != 5][:20]
+    np.testing.assert_allclose(times[-10:], expected[-10:], atol=0.002)
+
+
+def test_control_connection_changes_settings_during_a_stream() -> None:
+    phone = _FakePhone()
+    control = TwinCamControl(f"twincam://127.0.0.1:{phone.port}")
+    try:
+        assert control.status["streaming"]
+        control.request(cmd="set", iso=800)
+    finally:
+        control.close()
+        phone.close()
+    assert phone.commands[0]["describe"] == 1
+    assert phone.commands[1] == {"cmd": "set", "iso": 800}

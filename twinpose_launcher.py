@@ -681,9 +681,18 @@ class TwinPoseLauncher(QMainWindow):
         cam_grid.setColumnStretch(2, 1)
         cam_grid.setColumnStretch(3, 1)
 
+        self._twincam_btn = QPushButton("TwinCam Control...")
+        self._twincam_btn.setToolTip("Live picture, exposure, ISO, focus and other settings of phones with TwinCam")
+        self._twincam_btn.clicked.connect(self._open_twincam_control)
+        self._twincam_use_btn = QPushButton("Use TwinCam Profile")
+        self._twincam_use_btn.setToolTip("Take both camera addresses and settings saved in TwinCam Control")
+        self._twincam_use_btn.clicked.connect(self._use_twincam_profile)
+
         cam_btns = QHBoxLayout()
         cam_btns.addWidget(self._scan_cams_btn)
         cam_btns.addWidget(self._apply_delay_btn)
+        cam_btns.addWidget(self._twincam_btn)
+        cam_btns.addWidget(self._twincam_use_btn)
         cam_btns.addStretch(1)
         cam_grid.addLayout(cam_btns, 3, 0, 1, 6)
         main_layout.addWidget(cam_group)
@@ -1079,6 +1088,29 @@ class TwinPoseLauncher(QMainWindow):
         self._process.terminate()
         if not self._process.waitForFinished(2500):
             self._process.kill()
+
+    def _open_twincam_control(self) -> None:
+        # Its own process: it stays open while calibration or tracking runs.
+        started = QProcess.startDetached(sys.executable, [str(REPO_ROOT / "twincam_control.py")], str(REPO_ROOT))
+        ok = started[0] if isinstance(started, tuple) else started
+        self._append_log("[launcher] TwinCam Control opened" if ok else "[launcher] Could not open TwinCam Control")
+
+    def _use_twincam_profile(self, path: Path | None = None) -> None:
+        from twincam_control import PROFILES_PATH, load_profiles, profile_urls  # needs this module's theme
+
+        data = load_profiles(path or PROFILES_PATH)
+        urls = profile_urls(data)
+        if not urls:
+            self._append_log("[launcher] No saved TwinCam profile: set the cameras up in TwinCam Control and press Save")
+            return
+        for side, combo, edit in (
+            ("a", self._cam_a_type_combo, self._cam_a_edit),
+            ("b", self._cam_b_type_combo, self._cam_b_edit),
+        ):
+            if side in urls:
+                combo.setCurrentIndex(combo.findData("ip"))
+                edit.setText(urls[side])
+        self._append_log(f"[launcher] TwinCam profile '{data['active']}': camera {', '.join(sorted(urls)).upper()}")
 
     def _run_scan_cameras(self) -> None:
         cfg = self._collect_config()
