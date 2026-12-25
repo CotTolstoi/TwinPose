@@ -13,7 +13,8 @@ from .math_unity import normalize, quat_slerp
 
 CORE_JOINT_INDICES = frozenset({0, 1, 2, 3, 4, 5, 6, 11, 12, 17, 18, 19})
 LEG_CHAIN_JOINTS = frozenset({13, 14, 15, 16})
-SINGLE_VIEW_CHILD_JOINTS: tuple[int, ...] = (7, 8, 9, 10, 13, 14, 15, 16)
+FOOT_JOINTS: tuple[int, ...] = (20, 21, 22, 23, 24, 25)
+SINGLE_VIEW_CHILD_JOINTS: tuple[int, ...] = (7, 8, 9, 10, 13, 14, 15, 16) + FOOT_JOINTS
 TORSO_WIDTH_PAIRS: tuple[tuple[int, int, str], ...] = (
     (5, 6, "shoulder_width"),
     (11, 12, "hip_width"),
@@ -385,6 +386,35 @@ def intersect_ray_sphere(
     return None
 
 
+def solve_ray_depth(
+    ray_origin: np.ndarray,
+    ray_dir: np.ndarray,
+    parent_pos: np.ndarray,
+    bone_len: float,
+    pred_pos: np.ndarray,
+    pred_sigma_m: float,
+    bone_sigma_m: float = 0.04,
+) -> np.ndarray | None:
+    """Point on the ray that best agrees with both the bone length and the predicted position.
+
+    A bone seen side-on is nearly tangent to the sphere of its length, so there an exact intersection turns
+    a few px of noise into 10+ cm of depth; weighing both cues keeps the depth near the prediction instead.
+    """
+    t = float(np.dot(pred_pos - ray_origin, ray_dir))
+    t_pred = t
+    w_pred = 1.0 / pred_sigma_m**2
+    w_bone = 1.0 / bone_sigma_m**2
+    for _ in range(6):
+        vec = ray_origin + t * ray_dir - parent_pos
+        dist = float(np.linalg.norm(vec))
+        if dist < 1e-6:
+            break
+        slope = float(np.dot(vec, ray_dir)) / dist
+        grad = w_bone * slope * (dist - bone_len) + w_pred * (t - t_pred)
+        t -= grad / (w_bone * slope * slope + w_pred)
+    return ray_origin + t * ray_dir if t > 0.05 else None
+
+
 def build_unity_ray(
     pixel_xy: np.ndarray,
     cam: object,
@@ -537,7 +567,6 @@ class SkeletonFilter:
         torso_width_min_ratio: float = 0.55,
         torso_width_max_ratio: float = 1.45,
         enable_single_view_ray_sphere: bool = True,
-        ray_sphere_miss_tol_m: float = 0.035,
         ray_sphere_max_jump_m: float = 0.22,
         bone_length_tol: float = 0.08,
     ) -> None:
@@ -557,7 +586,6 @@ class SkeletonFilter:
         self.torso_width_min_ratio = float(torso_width_min_ratio)
         self.torso_width_max_ratio = float(torso_width_max_ratio)
         self.enable_single_view_ray_sphere = bool(enable_single_view_ray_sphere)
-        self.ray_sphere_miss_tol_m = float(ray_sphere_miss_tol_m)
         self.ray_sphere_max_jump_m = float(ray_sphere_max_jump_m)
 
         self._filters: list[OneEuroFilter3D] = []
@@ -570,12 +598,15 @@ class SkeletonFilter:
         self._last_rel_offset = np.full((26, 3), np.nan, dtype=np.float64)
         self._last_seen_ts = np.full(26, -1e9, dtype=np.float64)
         self._last_raw_seen_ts = np.full(26, -1e9, dtype=np.float64)
+        self._last_dlt_ts = np.full(26, -1e9, dtype=np.float64)
         self._ever_seen = np.zeros(26, dtype=bool)
         self._outlier_streak = np.zeros(26, dtype=int)
         self._torso_widths: dict[str, deque[float]] = {
             "shoulder_width": deque(maxlen=90),
             "hip_width": deque(maxlen=90),
         }
+        # Foot points have no calibrated length, so their distance to the ankle is learned from two-camera frames.
+        self._foot_lengths: dict[int, deque[float]] = {j: deque(maxlen=90) for j in FOOT_JOINTS}
         self._last_ts: float | None = None
 
     @staticmethod
@@ -619,11 +650,18 @@ class SkeletonFilter:
         self._last_rel_offset.fill(np.nan)
         self._last_seen_ts.fill(-1e9)
         self._last_raw_seen_ts.fill(-1e9)
+        self._last_dlt_ts.fill(-1e9)
         self._ever_seen.fill(False)
         self._outlier_streak.fill(0)
-        for buf in self._torso_widths.values():
+        for buf in (*self._torso_widths.values(), *self._foot_lengths.values()):
             buf.clear()
         self._last_ts = None
+
+    def _bone_length(self, joint_idx: int, bname: str | None) -> float | None:
+        if bname is not None:
+            return self.bone_lengths_m.get(bname)
+        buf = self._foot_lengths.get(joint_idx)
+        return float(np.median(buf)) if buf and len(buf) >= 10 else None
 
     def _nominal_torso_width(self, key: str) -> float | None:
         prior = self.bone_lengths_m.get(key)
@@ -741,10 +779,7 @@ class SkeletonFilter:
         target_d = ref_len * (1.0 + (new_abs if rel_err > 0.0 else -new_abs))
         return parent_pos + vec * (target_d / dist)
 
-    def _clamp_relative_offset(self, rel: np.ndarray, bname: str | None) -> np.ndarray:
-        if bname is None:
-            return rel
-        ref_len = self.bone_lengths_m.get(bname)
+    def _clamp_relative_offset(self, rel: np.ndarray, ref_len: float | None) -> np.ndarray:
         if ref_len is None or ref_len <= 0.05:
             return rel
         dist = float(np.linalg.norm(rel))
@@ -874,43 +909,45 @@ class SkeletonFilter:
                 self._last_valid_pos[j] = filtered_p
                 self._last_seen_ts[j] = now_ts
                 self._last_raw_seen_ts[j] = now_ts
+                self._last_dlt_ts[j] = now_ts
                 self._ever_seen[j] = True
                 if parent_idx >= 0 and out_val[parent_idx]:
                     self._last_rel_offset[j] = filtered_p - out_pts[parent_idx]
+                    if j in self._foot_lengths and out_conf[parent_idx] >= 0.99:
+                        self._foot_lengths[j].append(float(np.linalg.norm(raw_p - self._last_raw_pos[parent_idx])))
 
                 out_pts[j] = filtered_p
                 out_val[j] = True
                 out_conf[j] = 1.0
                 dlt_used += 1
             elif self._ever_seen[j]:
-                # Geometric 1-camera fallback: intersect camera ray with parent bone-length sphere.
+                # Geometric 1-camera fallback: depth on the camera ray from parent bone length and motion.
                 ray_used = False
                 if (
                     self.enable_single_view_ray_sphere
                     and single_view_rays is not None
                     and j in single_view_rays
                     and parent_idx >= 0
-                    and bname is not None
                     and out_val[parent_idx]
                 ):
-                    ref_len = self.bone_lengths_m.get(bname)
+                    ref_len = self._bone_length(j, bname)
                     if ref_len is not None and ref_len > 0.05:
                         ray_o, ray_d = single_view_rays[j]
                         gap_s = max(dt, now_ts - float(self._last_seen_ts[j]))
-                        # Disambiguate 2-root sphere intersections using unlagged raw prediction
-                        # rather than One-Euro-lagged _last_valid_pos, which lags behind tangent crossings.
+                        # Predict from unlagged raw motion rather than One-Euro-lagged _last_valid_pos.
                         pred_pos = (
                             self._last_raw_pos[j] + self._last_raw_vel[j] * min(gap_s, 0.10)
                             if bool(np.all(np.isfinite(self._last_raw_pos[j])))
                             else self._last_valid_pos[j]
                         )
-                        cand = intersect_ray_sphere(
+                        cand = solve_ray_depth(
                             ray_o,
                             ray_d,
                             out_pts[parent_idx],
                             ref_len,
-                            prev_pos=pred_pos,
-                            miss_tol_m=self.ray_sphere_miss_tol_m,
+                            pred_pos,
+                            # Capped: without a second camera the depth would otherwise become free along the ray.
+                            pred_sigma_m=min(0.15, 0.03 + 0.6 * (now_ts - float(self._last_dlt_ts[j]))),
                         )
                         if cand is not None:
                             allowed_ray_jump = min(
@@ -974,7 +1011,12 @@ class SkeletonFilter:
 
                 if can_hold:
                     if parent_ok:
-                        rel = self._clamp_relative_offset(self._last_rel_offset[j].copy(), bname)
+                        # Let the limb coast. Its own velocity halves on every held frame; the parent's does not, so the
+                        # limb trails a moving parent, which is right for a planted foot and wrong for gliding.
+                        rel_vel = self._last_raw_vel[j] - self._last_raw_vel[parent_idx]
+                        rel = self._last_rel_offset[j] + 0.5 * min(dt, 0.04) * rel_vel
+                        rel = self._clamp_relative_offset(rel, self._bone_length(j, bname))
+                        self._last_rel_offset[j] = rel
                         step_p = out_pts[parent_idx] + rel
                     else:
                         self._last_vel[j] *= 0.5
