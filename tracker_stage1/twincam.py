@@ -182,6 +182,11 @@ class TwinCamControl:
         self._sock.close()
 
 
+def frame_to_bgr(frame: Any) -> np.ndarray:
+    """Convert a decoded av.VideoFrame to an OpenCV image."""
+    return frame.to_ndarray(format="bgr24")
+
+
 class ClockSync:
     """Maps the phone's monotonic clock to time.perf_counter() using the lowest-latency recent ping."""
 
@@ -369,24 +374,29 @@ class TwinCamCapture:
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         """Block until the next frame; on a broken connection reconnect and return (False, None)."""
+        frame = self.read_frame()
+        return (False, None) if frame is None else (True, frame_to_bgr(frame))
+
+    def read_frame(self) -> Any | None:
+        """Like read(), but return the decoded av.VideoFrame, or None instead of (False, None)."""
         if self._released:
-            return False, None
+            return None
         try:
             if self._sock is None:
                 if not self._reconnect:
-                    return False, None
+                    return None
                 self._connect()
             while True:
                 frame = self._read_packet()
                 if frame is not None:
-                    return True, frame
+                    return frame
         except (OSError, RuntimeError, ValueError):
             self._disconnect()
             if not self._released and self._reconnect:
                 time.sleep(0.3)
-            return False, None
+            return None
 
-    def _read_packet(self) -> np.ndarray | None:
+    def _read_packet(self) -> Any | None:
         import av
 
         (
@@ -405,7 +415,6 @@ class TwinCamCapture:
             return None
         if not frames or exposure_us * 1e-6 >= 1.0 / float(self.config["fps"]):
             return None  # an over-exposed frame only exists to shift the camera phase
-        image = frames[-1].to_ndarray(format="bgr24")
         now = time.perf_counter()
         # Rows are read out one after another. Use the middle row's time: the readout takes 7 ms on one phone and
         # 31 ms on another, so first-row times of two cameras would not describe the same moment.
@@ -419,7 +428,7 @@ class TwinCamCapture:
         self.rolling_shutter_ms = skew_us * 1e-3
         if ts is not None and self._sync_period_s > 0.0:
             self._steer_phase(ts)
-        return image
+        return frames[-1]
 
     def _steer_phase(self, ts: float) -> None:
         if self._settle_frames > 0:  # frames already in the camera pipeline still have the old phase
@@ -448,6 +457,7 @@ __all__ = [
     "TwinCamControl",
     "build_twincam_url",
     "default_bitrate",
+    "frame_to_bgr",
     "is_twincam_url",
     "parse_twincam_url",
     "phase_shift_ns",

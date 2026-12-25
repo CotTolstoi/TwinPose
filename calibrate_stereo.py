@@ -17,6 +17,7 @@ import numpy as np
 from tracker_stage1.calibration import (
     CameraCalibration,
     backup_file,
+    calibration_for_source,
     is_stream_url,
     load_calibration,
     parse_camera_source,
@@ -696,6 +697,7 @@ def _stub_calibration(name: str, index: int, intr: dict[str, Any]) -> CameraCali
         R=np.eye(3, dtype=np.float64),
         P_norm=np.hstack([np.eye(3, dtype=np.float64), np.zeros((3, 1), dtype=np.float64)]),
         world_position=np.zeros(3, dtype=np.float64),
+        source=intr.get("source"),
     )
 
 
@@ -759,6 +761,10 @@ def run_stereo(args: argparse.Namespace) -> int:
 
     stub_a = _stub_calibration("111f", idx_a, intr_a)
     stub_b = _stub_calibration("0002", idx_b, intr_b)
+    # calibration.toml keeps the stereo sources, so its matrices must be the ones for their size and zoom.
+    stub_a, stub_b = calibration_for_source(stub_a, src_a), calibration_for_source(stub_b, src_b)
+    intr_a = {**intr_a, "size": [stub_a.width, stub_a.height], "matrix": stub_a.K.tolist()}
+    intr_b = {**intr_b, "size": [stub_b.width, stub_b.height], "matrix": stub_b.K.tolist()}
 
     board_cfg = BoardConfig(legacy_pattern=bool(args.legacy_pattern))
     board, detector = create_charuco_detector(board_cfg)

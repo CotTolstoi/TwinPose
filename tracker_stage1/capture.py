@@ -6,22 +6,34 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 
 from .calibration import CameraCalibration, is_stream_url, parse_camera_source
-from .twincam import TwinCamCapture, is_twincam_url
+from .twincam import TwinCamCapture, frame_to_bgr, is_twincam_url
 
 
-@dataclass(slots=True)
 class TimestampedFrame:
-    """Single captured frame with monotonic timestamp and sequence ID."""
+    """Single captured frame with monotonic timestamp and sequence ID.
 
-    frame_id: int
-    ts: float
-    image: np.ndarray
+    A TwinCam frame arrives as decoded YUV and becomes BGR on first use: a 120 FPS camera delivers far more frames
+    than are ever looked at.
+    """
+
+    __slots__ = ("frame_id", "ts", "_image")
+
+    def __init__(self, frame_id: int, ts: float, image: Any) -> None:
+        self.frame_id = frame_id
+        self.ts = ts
+        self._image = image
+
+    @property
+    def image(self) -> np.ndarray:
+        if not isinstance(self._image, np.ndarray):
+            self._image = frame_to_bgr(self._image)
+        return self._image
 
 
 @dataclass(slots=True)
@@ -92,6 +104,14 @@ class SyncBuffer:
             sync_err_ms=best_signed_diff * 1000.0,
             sync_lookup_ms=lookup_ms,
         )
+
+
+def _read_frame(cap: cv2.VideoCapture | TwinCamCapture) -> tuple[bool, Any]:
+    """Like cap.read(), but a TwinCam frame stays unconverted for TimestampedFrame."""
+    if isinstance(cap, TwinCamCapture):
+        frame = cap.read_frame()
+        return frame is not None, frame
+    return cap.read()
 
 
 def _frame_timestamp(cap: object) -> float:
@@ -254,7 +274,7 @@ class LatestFrameCapture:
 
     def _reader_loop(self) -> None:
         while not self._stop_event.is_set():
-            ok, frame = self._cap.read()
+            ok, frame = _read_frame(self._cap)
             ts = _frame_timestamp(self._cap)
             if not ok or frame is None:
                 self._read_failures += 1
@@ -358,7 +378,7 @@ class CameraStream:
 
     def _reader_loop(self) -> None:
         while not self._stop_event.is_set():
-            ok, frame = self._cap.read()
+            ok, frame = _read_frame(self._cap)
             ts = _frame_timestamp(self._cap)
             if not ok or frame is None:
                 self._read_failures += 1

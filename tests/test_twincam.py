@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from tracker_stage1.calibration import parse_camera_source
-from tracker_stage1.capture import LatestFrameCapture
+from tracker_stage1.capture import LatestFrameCapture, TimestampedFrame
 from tracker_stage1 import twincam_usb
 from tracker_stage1.twincam import (
     DEFAULT_CONFIG,
@@ -28,7 +28,7 @@ from tracker_stage1.twincam import (
     phase_shift_ns,
     usb_serial,
 )
-from tracker_stage2.sync_engine import KeypointTimeAligner
+from tracker_stage2.sync_engine import FreshASyncBuffer, KeypointTimeAligner
 
 PHONE_CLOCK_AHEAD_NS = 5_000_000_000_123
 READOUT_US = 8_000
@@ -118,6 +118,46 @@ def test_keypoint_aligner_moves_joints_to_the_other_exposure_time() -> None:
     np.testing.assert_allclose(out[3], at(0.033)[3])  # low-confidence joints are not extrapolated
     np.testing.assert_allclose(aligner.align(at(0.033), scores, 0.033, 0.023)[15], at(0.023)[15])  # reused frame
     np.testing.assert_allclose(aligner.align(at(0.5), scores, 0.5, 0.51), at(0.5))  # gap too long
+
+
+_PIXEL = np.zeros((1, 1, 3), dtype=np.uint8)
+
+
+def _simulate_pairs(
+    exact: bool, fps_a: int, fps_b: int, phase_ms: float, busy_ms: float = 0.0, lost_b: tuple[int, ...] = ()
+) -> list[tuple[float, float, float]]:
+    """Feed two cameras in capture order; return (time the pair left, A capture time, B capture time) in ms."""
+    buf = FreshASyncBuffer(max_backlog_age_s=0.25, exact_timestamps=exact)
+    events = [(1000.0 + i * 1000.0 / fps_a, "a", i) for i in range(fps_a)]
+    events += [(1000.0 + phase_ms + i * 1000.0 / fps_b, "b", i) for i in range(fps_b) if i not in lost_b]
+    pairs, free_at = [], 0.0
+    for now, camera, i in sorted(events):
+        frame = TimestampedFrame(i, now * 1e-3, _PIXEL)
+        buf.push_a(frame) if camera == "a" else buf.push_b(frame)
+        if now >= free_at and (pair := buf.try_pop_pair(delay_ms=0.0)) is not None:
+            pairs.append((now, pair.frame_a.ts * 1e3, pair.frame_b.ts * 1e3))
+            free_at = now + busy_ms
+    return pairs
+
+
+def test_exact_pairs_leave_early_but_stay_the_same_pairs() -> None:
+    for phase_ms in (-14.0, -1.0, 1.0, 14.0):
+        early = _simulate_pairs(True, 30, 30, phase_ms, lost_b=(12,))
+        late = _simulate_pairs(False, 30, 30, phase_ms, lost_b=(12,))
+        steady = slice(3, 11)  # the frame interval has to be seen once, and a lost frame changes the wait
+        assert [p[1:] for p in early[steady]] == [p[1:] for p in late[steady]]
+        wait = [left - a for left, a, _ in early[steady]]
+        np.testing.assert_allclose(wait, max(0.0, phase_ms), atol=1e-6)
+        assert max(abs(a - b) for _, a, b in early if b < 1350.0 or b > 1450.0) < 17.0
+    waited = [left - a for left, a, _ in _simulate_pairs(False, 30, 30, -1.0)]
+    np.testing.assert_allclose(waited, 1000.0 / 30 - 1.0, atol=1e-6)
+
+
+def test_busy_consumer_gets_the_newest_exact_pair() -> None:
+    age = lambda pairs: max(left - a for left, a, _ in pairs[-20:])  # noqa: E731
+    assert age(_simulate_pairs(False, 120, 120, 2.0, busy_ms=20.0)) > 200.0
+    assert age(_simulate_pairs(True, 120, 120, 2.0, busy_ms=20.0)) < 9.0
+    assert age(_simulate_pairs(True, 120, 30, 2.0, busy_ms=20.0)) < 25.0
 
 
 class _FakePhone:
@@ -246,7 +286,10 @@ def test_stream_delivers_frames_with_capture_times_in_the_pc_clock() -> None:
     middle_row_s = READOUT_US * 0.5e-6
     expected = [t + middle_row_s for i, t in enumerate(phone.capture_times) if i != 5]
     np.testing.assert_allclose([f.ts for f in got], expected, atol=0.002)
-    assert got[-1].image.mean() == pytest.approx(40 + 4 * (phone.frames - 1), abs=4)
+    # Converted only now, long after the decoder moved on: every frame must still hold its own picture.
+    brightness = [40 + 4 * i for i in range(phone.frames) if i != 5]
+    np.testing.assert_allclose([f.image.mean() for f in got], brightness, atol=4)
+    assert got[0].image is got[0].image
     assert not math.isnan(cap._cap.last_latency_ms)
 
 

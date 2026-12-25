@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 import sys
 import time
 import tomllib
@@ -14,6 +15,7 @@ import numpy as np
 
 from tracker_stage1.calibration import (
     ROTATION_MODES,
+    calibration_for_source,
     load_calibration,
     parse_camera_source,
     rotate_image,
@@ -47,6 +49,7 @@ from tracker_stage2.osc_sender import VRChatOSCSender
 from tracker_stage2.replay import RawStreamRecorder, RawStreamReplayer
 from tracker_stage2.rig import PROFILE_CYCLE, TRACKER_PROFILES, VRChatRigSynthesizer
 from tracker_stage2.pose_batch import POSE_TTA_MODES
+from tracker_stage2.pose_upsampler import PoseUpsampler
 from tracker_stage2.roi_pose_tracker import RoiPoseTracker
 from tracker_stage2.steamvr_sender import DEFAULT_STEAMVR_PIPE, SteamVRSlimeSender
 from tracker_stage2.sync_engine import FreshASyncBuffer, KeypointTimeAligner, SyncBuffer
@@ -89,7 +92,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cam-a-rotate", choices=ROTATION_MODES, default="none", help="Pre-inference rotation for Cam A (default: none)")
     parser.add_argument("--cam-b-rotate", choices=ROTATION_MODES, default="none", help="Pre-inference rotation for Cam B (default: none)")
     parser.add_argument("--min-score", type=float, default=0.35, help="Minimum 2D keypoint confidence score (default: 0.35)")
-    parser.add_argument("--max-reproj-px", type=float, default=12.0, help="Maximum DLT reprojection error in px (default: 12.0)")
+    parser.add_argument("--max-reproj-px", type=float, default=12.0, help="Maximum DLT reprojection error in px of the calibrated frame size (default: 12.0)")
     parser.add_argument("--mode", choices=POSE_MODES, default="balanced", help="RTMPose/YOLOX mode (default: balanced)")
     parser.add_argument("--sync-mode", choices=("fresh_a", "latest_b"), default="fresh_a", help="Frame sync pairing mode (default: fresh_a)")
     parser.add_argument("--roi-pad", type=float, default=0.30, help="Skeleton ROI padding ratio (default: 0.30)")
@@ -107,7 +110,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sole-offset-mm", type=float, default=20.0, help="Shoe sole thickness below heel/toe in mm (default: 20.0)")
     parser.add_argument("--scale-factor", type=float, default=1.0, help="Unity world scale multiplier (default: 1.0)")
     parser.add_argument("--max-jump-m", type=float, default=0.28, help="Kinematic single-step jump gate in meters (default: 0.28)")
-    parser.add_argument("--predict-ms", type=float, default=0.0, help="Extrapolate fast joints this far ahead to offset camera latency; 0 = off, try 30-50 (default: 0)")
+    parser.add_argument("--predict-ms", type=float, default=0.0, help="Extrapolate fast joints this far ahead to offset camera latency; 0 = off, 40 is a good start for 100-130 ms total delay; quicker but rougher motion (default: 0)")
+    parser.add_argument("--output-hz", type=float, default=0.0, help="Send tracker poses at this rate, extrapolated up to 35 ms between camera results (live and video replay); 0 = once per result, otherwise at least twice the camera rate, try 120 (default: 0)")
     parser.add_argument("--max-hold-ms", type=float, default=150.0, help="Short occlusion hold duration in ms (default: 150.0)")
     parser.add_argument("--bone-length-tol", type=float, default=0.08, help="Kinematic bone-length constraint tolerance ratio; < 0 disables (default: 0.08)")
     parser.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds; 0 = until quit (default: 0)")
@@ -132,6 +136,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.record_video_dir is not None and args.replay_video_dir is not None:
         parser.error("--record-video-dir and --replay-video-dir cannot be used together.")
+    if args.output_hz != 0.0 and not 60.0 <= args.output_hz <= 1000.0:
+        parser.error("--output-hz must be 0 (off) or between 60 and 1000.")
     return args
 
 
@@ -608,6 +614,7 @@ def run_live(args: argparse.Namespace) -> int:
     steamvr: SteamVRSlimeSender | None = None
     blender_sender: BlenderUDPSender | None = None
     osc: VRChatOSCSender | None = None
+    upsampler: PoseUpsampler | None = None
     recorder: RawStreamRecorder | None = None
     telemetry: Stage2Telemetry | None = None
     tracker: RoiPoseTracker | None = None
@@ -634,6 +641,24 @@ def run_live(args: argparse.Namespace) -> int:
         cam_a, cam_b = cameras[0], cameras[1]
         src_a = args.cam0 if args.cam0 is not None else cam_a.effective_source
         src_b = args.cam1 if args.cam1 is not None else cam_b.effective_source
+        if video_reader is not None:  # a session keeps the original calibration next to video of another size
+            src_a = video_reader.meta.get("cam_a_source", cam_a.effective_source)
+            src_b = video_reader.meta.get("cam_b_source", cam_b.effective_source)
+        cam_a, cam_b = calibration_for_source(cam_a, src_a), calibration_for_source(cam_b, src_b)
+        if video_reader is not None:
+            for cam, side in ((cam_a, "a"), (cam_b, "b")):
+                video_size = (video_reader.meta.get(f"width_{side}"), video_reader.meta.get(f"height_{side}"))
+                if all(video_size) and video_size != (cam.width, cam.height):
+                    raise ValueError(
+                        f"Camera '{cam.name}': the recorded video is {video_size[0]}x{video_size[1]}, but the calibration "
+                        f"is for {cam.width}x{cam.height}. Use the calibration this session was recorded with."
+                    )
+        # The limit is in pixels of the calibrated size, so it has to shrink or grow with the picture.
+        max_reproj_px = args.max_reproj_px * min(
+            cam_a.K[0, 0] / cameras[0].K[0, 0], cam_b.K[0, 0] / cameras[1].K[0, 0]
+        )
+        if max_reproj_px != args.max_reproj_px:
+            print(f"[cal] Reprojection limit scaled with the picture: {args.max_reproj_px:g} -> {max_reproj_px:.1f} px")
         # TwinCam frames carry true capture times in one clock, so there is no delay left to compensate.
         if video_reader is not None:
             exact_sync = bool(video_reader.meta.get("exact_timestamps", False))
@@ -722,6 +747,13 @@ def run_live(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             enable_trackers=(not use_steamvr),
         )
+        send_trackers = (
+            steamvr.send_poses
+            if steamvr is not None
+            else partial(osc.send_trackers, include_head=(args.head_align == "continuous"))
+        )
+        if args.output_hz > 0.0:
+            upsampler = PoseUpsampler(send_trackers, args.output_hz)
         blender_sender = (
             BlenderUDPSender(host=args.blender_host, port=args.blender_port)
             if args.blender_preview
@@ -752,6 +784,8 @@ def run_live(args: argparse.Namespace) -> int:
                     "cam_b_rotate": args.cam_b_rotate,
                     "cam_a_name": cam_a.name,
                     "cam_b_name": cam_b.name,
+                    "cam_a_source": src_a,
+                    "cam_b_source": src_b,
                 },
             )
             print(f"[rec-video] Recording synchronized session -> {args.record_video_dir}")
@@ -792,7 +826,9 @@ def run_live(args: argparse.Namespace) -> int:
             pair_iter = video_reader.iter_pairs(realtime=bool(args.replay_realtime))
             replay_start_wall = time.perf_counter()
         elif args.sync_mode == "fresh_a":
-            fresh_buf = FreshASyncBuffer(maxlen_a=60, maxlen_b=120, max_backlog_age_s=0.25)
+            fresh_buf = FreshASyncBuffer(
+                maxlen_a=60, maxlen_b=120, max_backlog_age_s=0.25, exact_timestamps=exact_sync
+            )
             stream_a = CameraStream(cam_a, target_fps=30, buffer_size=60, on_frame_buffer=fresh_buf, source=src_a)
             stream_b = CameraStream(cam_b, target_fps=60, buffer_size=120, on_frame_buffer=fresh_buf.make_b_sink(), source=src_b)
         else:
@@ -889,7 +925,7 @@ def run_live(args: argparse.Namespace) -> int:
                 cam_a,
                 cam_b,
                 min_score=args.min_score,
-                max_reproj_px=args.max_reproj_px,
+                max_reproj_px=max_reproj_px,
             )
             dlt_ms = (time.perf_counter() - t_dlt0) * 1000.0
 
@@ -907,6 +943,8 @@ def run_live(args: argparse.Namespace) -> int:
                 skel_filter.reset()
                 predictor.reset()
                 rig.reset()
+                if upsampler is not None:
+                    upsampler.reset()
                 if blender_rig is not None:
                     blender_rig.reset()
                 if gesture_detector is not None:
@@ -966,14 +1004,11 @@ def run_live(args: argparse.Namespace) -> int:
                 if not use_steamvr and new_align is not None and args.head_align == "pulse" and ctrl_state.osc_enabled and "head" in poses:
                     osc.send_head_pulse(poses["head"])
                 if ctrl_state.osc_enabled:
-                    if steamvr is not None:
-                        osc_sent = steamvr.send_poses(poses, TRACKER_PROFILES[ctrl_state.profile])
+                    active_ids = TRACKER_PROFILES[ctrl_state.profile]
+                    if upsampler is not None:
+                        osc_sent = upsampler.submit(poses, active_ids, frame_ts)
                     else:
-                        osc_sent = osc.send_trackers(
-                            poses,
-                            TRACKER_PROFILES[ctrl_state.profile],
-                            include_head=(args.head_align == "continuous"),
-                        )
+                        osc_sent = send_trackers(poses, active_ids)
                 if blender_sender is not None and blender_rig is not None:
                     blender_poses = blender_rig.synthesize(
                         out_pts_m,
@@ -1146,6 +1181,8 @@ def run_live(args: argparse.Namespace) -> int:
                 f"[replay-video] Read {pairs_read}/{video_replay_stats['pairs_total']} pairs "
                 f"in {replay_elapsed_s:.2f}s ({replay_fps:.1f} pairs/s, realtime={bool(args.replay_realtime)})"
             )
+        if upsampler is not None:
+            upsampler.close()
         if steamvr is not None:
             steamvr.close()
         if blender_sender is not None:

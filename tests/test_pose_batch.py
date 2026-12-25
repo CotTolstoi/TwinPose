@@ -81,6 +81,24 @@ def test_all_cameras_share_one_batch_and_map_back_to_image_pixels(tta: str, per_
     assert model([]) == []
 
 
+def test_network_input_is_the_normalized_crop_and_its_mirror_image() -> None:
+    session, feeds = _FakeSession(), []
+    run = session.run
+    session.run = lambda outputs, feed: (feeds.append(feed["input"].copy()), run(outputs, feed))[1]  # type: ignore
+    mean, std = (123.675, 116.28, 103.53), (58.395, 57.12, 57.375)
+    model = BatchedRTMPose(session, (W, H), mean, std, tta="flip")
+    image = np.random.default_rng(3).integers(0, 256, (H, W, 3), dtype=np.uint8)
+    bbox = np.array([0.1 * W, 0.1 * H, 0.9 * W, 0.9 * H])  # with the 25 % padding exactly the whole image
+    model([(image, bbox)] * 2)
+    model([(image, bbox)])
+    scale = 1.0 / np.asarray(std, dtype=np.float32)
+    expected = ((image.astype(np.float32) - np.asarray(mean, dtype=np.float32)) * scale).transpose(2, 0, 1)
+    for batch in feeds:
+        for i, crop in enumerate(batch):
+            np.testing.assert_array_equal(crop, expected[:, :, ::-1] if i % 2 else expected)
+    assert [len(batch) for batch in feeds] == [4, 2]
+
+
 def test_flip_average_does_not_swap_left_and_right() -> None:
     """In the mirrored crop the network still labels by its own left/right, so joints must be swapped back."""
     items = [(_image_with_dot(640.0, 350.0), np.array([500.0, 100.0, 780.0, 640.0], dtype=np.float32))]

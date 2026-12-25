@@ -457,7 +457,11 @@ class FilteredSkeleton:
 
 
 class MotionPredictor:
-    """Extrapolates moving joints by lead_ms to offset camera latency; joints at rest are left untouched."""
+    """Extrapolates moving joints by lead_ms to offset camera latency; joints at rest are left untouched.
+
+    Limbs turn around their parent joint without stretching, which also limits how far a kick that stops
+    abruptly is thrown past its real end point.
+    """
 
     def __init__(
         self,
@@ -495,13 +499,24 @@ class MotionPredictor:
             step = (current - self._prev) / max(dt, 1e-3)
             alpha = dt / (dt + self.velocity_tau_s)
             self._vel = np.where(np.isfinite(step), (1.0 - alpha) * self._vel + alpha * step, 0.0)
+        speed = np.linalg.norm(self._vel, axis=1)
         self._prev = current
         self._prev_ts = float(ts)
 
-        speed = np.linalg.norm(self._vel, axis=1)
         gain = np.clip((speed - self.min_speed_mps) / (self.full_speed_mps - self.min_speed_mps), 0.0, 1.0)
         gain *= np.minimum(1.0, self.max_speed_mps / np.maximum(speed, 1e-9))
-        return pts + self.lead_s * gain[:, None] * self._vel
+        out = pts + self.lead_s * gain[:, None] * self._vel
+
+        # Scaled by the child's own gain so a planted foot is not dragged along by a moving knee.
+        for child, (parent, _) in EXTENDED_PARENTS.items():
+            if gain[child] <= 0.0 or not (ok[child] and ok[parent]):
+                continue
+            bone = out[child] - out[parent]
+            length = float(np.linalg.norm(bone))
+            if length > 1e-6:
+                scale = float(np.linalg.norm(pts[child] - pts[parent])) / length
+                out[child] += gain[child] * (scale - 1.0) * bone
+        return out
 
 
 class SkeletonFilter:

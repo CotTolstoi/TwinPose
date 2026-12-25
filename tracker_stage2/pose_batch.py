@@ -58,8 +58,10 @@ class BatchedRTMPose:
         self._session = session
         self._input_name = session.get_inputs()[0].name
         self._w, self._h = int(input_size[0]), int(input_size[1])
-        self._mean = np.asarray(mean, dtype=np.float32)
-        self._inv_std = 1.0 / np.asarray(std, dtype=np.float32)
+        levels = np.arange(256, dtype=np.float32)
+        inv_std = 1.0 / np.asarray(std, dtype=np.float32)
+        self._normalized = [(levels - m) * k for m, k in zip(np.asarray(mean, dtype=np.float32), inv_std)]
+        self._batch = np.empty((0, 3, self._h, self._w), dtype=np.float32)
         self.tta = tta
         self._scales: tuple[float, ...] = (1.0,)
         if tta == "full":
@@ -78,7 +80,10 @@ class BatchedRTMPose:
             return None
         return cls(session, tuple(size), pose_model.mean, pose_model.std, tta=tta, roi_pad=roi_pad)
 
-    def _crop(self, image: np.ndarray, bbox: np.ndarray, scale: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _crop(
+        self, image: np.ndarray, bbox: np.ndarray, scale: float, out: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Write the normalized crop (and its mirror image, if out has room for two) and return centre and size."""
         x1, y1, x2, y2 = (float(v) for v in bbox)
         centre = np.array([0.5 * (x1 + x2), 0.5 * (y1 + y2)])
         bw = (x2 - x1) * _BBOX_PADDING * scale
@@ -91,24 +96,28 @@ class BatchedRTMPose:
         sx, sy = self._w / bw, self._h / bh
         warp = np.array([[sx, 0.0, 0.5 * self._w - centre[0] * sx], [0.0, sy, 0.5 * self._h - centre[1] * sy]])
         patch = cv2.warpAffine(image, warp, (self._w, self._h), flags=cv2.INTER_LINEAR)
-        tensor = ((patch.astype(np.float32) - self._mean) * self._inv_std).transpose(2, 0, 1)
-        return tensor, centre, np.array([bw, bh])
+        for channel, table in enumerate(self._normalized):
+            cv2.LUT(cv2.extractChannel(patch, channel), table, out[0, channel])
+            if len(out) > 1:
+                cv2.flip(out[0, channel], 1, out[1, channel])
+        return centre, np.array([bw, bh])
 
     def __call__(self, items: Sequence[tuple[np.ndarray, np.ndarray]]) -> list[tuple[np.ndarray, np.ndarray]]:
         """Return [(keypoints (K, 2), scores (K,)), ...] in image pixels, one entry per (image, bbox) item."""
         if not items:
             return []
         flip = self.tta != "off"
-        tensors: list[np.ndarray] = []
+        views = 2 if flip else 1
+        size = len(items) * len(self._scales) * views
+        if len(self._batch) < size:  # reused between calls: touching 5 MB of fresh memory costs over a millisecond
+            self._batch = np.empty((size, *self._batch.shape[1:]), dtype=np.float32)
+        batch = self._batch[:size]
         crops: list[tuple[np.ndarray, np.ndarray]] = []
         for image, bbox in items:
             for scale in self._scales:
-                tensor, centre, size = self._crop(image, bbox, scale)
-                crops.append((centre, size))
-                tensors.append(tensor)
-                if flip:
-                    tensors.append(tensor[:, :, ::-1])
-        simcc_x, simcc_y = self._session.run(None, {self._input_name: np.ascontiguousarray(np.stack(tensors))})
+                start = len(crops) * views
+                crops.append(self._crop(image, bbox, scale, batch[start : start + views]))
+        simcc_x, simcc_y = self._session.run(None, {self._input_name: batch})
 
         if flip:
             mirror = list(HALPE26_FLIP)

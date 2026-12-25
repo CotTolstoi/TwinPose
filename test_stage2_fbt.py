@@ -1379,9 +1379,9 @@ class TestStage2FBT(unittest.TestCase):
 
         pred = MotionPredictor(50.0)
         rng = np.random.default_rng(3)
-        for i in range(30):  # ankle 15 at a steady 2 m/s, ankle 16 only jitters by ~1 mm
+        for i in range(30):  # left leg at a steady 2 m/s, ankle 16 only jitters by ~1 mm
             cur = pts.copy()
-            cur[15, 2] += 2.0 * i / 30.0
+            cur[[11, 13, 15], 2] += 2.0 * i / 30.0
             cur[16] += rng.normal(0.0, 0.001, 3)
             out = pred.update(cur, valid, i / 30.0)
         self.assertAlmostEqual(float(out[15, 2] - cur[15, 2]), 0.10, delta=0.01)
@@ -1397,6 +1397,45 @@ class TestStage2FBT(unittest.TestCase):
         np.testing.assert_allclose(pred.update(moved, valid, 31 / 30.0)[15], moved[15], atol=1e-9)
         with self.assertRaises(ValueError):
             MotionPredictor(-1.0)
+
+    def test_24_motion_predictor_keeps_bone_lengths(self) -> None:
+        base = _make_neutral_unity_skeleton_m()
+        valid = np.ones(26, dtype=bool)
+        shin = base[15] - base[13]
+
+        def kick(angle_rad: float) -> np.ndarray:
+            cur = base.copy()
+            c, s = math.cos(angle_rad), math.sin(angle_rad)
+            cur[15] = base[13] + np.array([shin[0], c * shin[1] - s * shin[2], s * shin[1] + c * shin[2]])
+            return cur
+
+        # Shin swings out by 1.5 rad in 0.3 s (up to ~3 m/s at the ankle) and stops dead.
+        pred = MotionPredictor(50.0)
+        end = kick(-1.5)
+        travel = kick(-1.5)[15] - kick(-1.49)[15]
+        travel /= np.linalg.norm(travel)
+        past_end = []
+        lead = []
+        for i in range(40):
+            t = i / 30.0
+            u = min(1.0, max(0.0, t - 0.2) / 0.3)
+            cur = kick(-1.5 * 0.5 * (1.0 - math.cos(math.pi * u)))
+            out = pred.update(cur, valid, t)
+            self.assertAlmostEqual(float(np.linalg.norm(out[15] - out[13])), float(np.linalg.norm(shin)), delta=0.005)
+            lead.append(float(np.linalg.norm(out[15] - cur[15])))
+            past_end.append(float(np.dot(out[15] - end[15], travel)))
+        self.assertGreater(max(lead), 0.08)
+        self.assertLess(max(past_end), 0.076)  # 0.08 when bones may stretch
+        np.testing.assert_allclose(out, end, atol=1e-9)
+
+        # A squat over a planted foot: the knee leads, the foot must not slide with it.
+        pred.reset()
+        for i in range(15):
+            cur = base.copy()
+            cur[[11, 13], 1] -= 1.5 * i / 30.0
+            out = pred.update(cur, valid, i / 30.0)
+        self.assertLess(float(out[13, 1] - cur[13, 1]), -0.05)
+        np.testing.assert_allclose(out[15], cur[15], atol=1e-9)
 
 
 if __name__ == "__main__":
