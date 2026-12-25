@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -260,17 +261,29 @@ final class StreamServer {
     }
 
     private void pingLoop() {
+        while (!closed) {
+            try {
+                answerDatagrams();
+            } catch (IOException e) {
+                // For example Wi-Fi that dropped for a moment. The video reconnects, so the clock has to come back too.
+                if (!closed) {
+                    Log.w(TAG, "ping failed", e);
+                    SystemClock.sleep(200);
+                }
+            }
+        }
+    }
+
+    private void answerDatagrams() throws IOException {
         byte[] buf = new byte[32];
-        try {
-            DatagramSocket ds = new DatagramSocket(port);
+        try (DatagramSocket ds = new DatagramSocket(port)) {
             synchronized (this) {
                 pingSocket = ds;
                 if (closed) {
-                    ds.close();
                     return;
                 }
             }
-            while (!closed) {
+            while (true) {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 ds.receive(p);
                 long now = System.nanoTime();
@@ -281,10 +294,6 @@ final class StreamServer {
                 b.putLong(16, now);
                 p.setLength(24);
                 ds.send(p);
-            }
-        } catch (IOException e) {
-            if (!closed) {
-                Log.e(TAG, "ping failed", e);
             }
         }
     }

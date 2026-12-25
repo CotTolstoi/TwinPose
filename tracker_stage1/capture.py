@@ -121,6 +121,15 @@ def _frame_timestamp(cap: object) -> float:
     return time.perf_counter()
 
 
+def _open_twincam(url: str, label: str) -> TwinCamCapture:
+    try:
+        return TwinCamCapture(url)
+    except (OSError, RuntimeError, ValueError) as exc:
+        # The phone's own errors and those of adb already say what to do.
+        hint = " Open TwinCam on that phone and check its address." if isinstance(exc, OSError) else ""
+        raise RuntimeError(f"Failed to open TwinCam '{label}' ({url}): {exc}.{hint}") from exc
+
+
 def _open_capture_device(
     source: int | str,
     width: int | None,
@@ -136,7 +145,10 @@ def _open_capture_device(
     )
 
     if is_stream_url(parsed):
-        cap = TwinCamCapture(str(parsed)) if is_twincam_url(parsed) else cv2.VideoCapture(str(parsed), cv2.CAP_FFMPEG)
+        if is_twincam_url(parsed):
+            cap = _open_twincam(str(parsed), label)
+        else:
+            cap = cv2.VideoCapture(str(parsed), cv2.CAP_FFMPEG)
         if not cap.isOpened():
             raise RuntimeError(
                 f"Failed to open stream '{label}' ({parsed}) via FFmpeg. "

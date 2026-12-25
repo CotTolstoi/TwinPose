@@ -40,13 +40,12 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** One camera -> hardware H.264 encoder -> TCP pipeline with manual exposure and per-frame capture times. */
 final class CameraSession {
     private static final int FRAME_MAGIC = 0x31435054; // "TPC1"
     private static final int HEADER_BYTES = 40;
-    /** Makes every second frame unused by later ones, so that it can be left out. The encoder then invents timestamps. */
-    private static final String DISPOSABLE_FRAMES = "vendor.mtk.ext.venc.smvr.feature-on";
 
     private static final class Packet {
         final byte[] bytes;
@@ -72,6 +71,7 @@ final class CameraSession {
     private final CameraInfo.Mode mode;
     private final BatchClock batchClock; // null when the encoder reports true capture times
     private final CameraCharacteristics characteristics;
+    private final boolean bootTimestamps; // SENSOR_TIMESTAMP is CLOCK_BOOTTIME
     private final JSONObject settings = new JSONObject();
     private long exposureNs;
     private int iso;
@@ -91,7 +91,9 @@ final class CameraSession {
     private int dropped;
     private volatile boolean closed;
     private volatile long rollingShutterNs;
-    /** Exposure of recent frames by sensor timestamp in microseconds, the key the encoder reports back. */
+    /** CLOCK_BOOTTIME minus CLOCK_MONOTONIC: the time the phone has slept. It cannot sleep while the camera is open. */
+    private final long bootOffsetNs = bootOffset();
+    /** Exposure of recent frames by capture time in microseconds. All times in the app are CLOCK_MONOTONIC. */
     private final LongSparseArray<Long> exposures = new LongSparseArray<>();
 
     CameraSession(Context context, OutputStream out, JSONObject cfg, Runnable onBroken)
@@ -109,6 +111,9 @@ final class CameraSession {
         if (mode == null) {
             throw new IOException("this camera cannot do " + fps + " FPS at " + width + "x" + height);
         }
+        Integer source = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+        this.bootTimestamps = source != null
+                && source == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
         long wanted = cfg.optLong("sync_period_us") * 1000L;
         this.periodNs = wanted > 0 ? wanted : 1_000_000_000L / mode.sensorFps;
         this.batchClock = mode.keepEvery > 1 ? new BatchClock(mode.batch, periodNs) : null;
@@ -145,6 +150,8 @@ final class CameraSession {
         cameraThread.start();
         codecThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
+        // Before the encoder starts, because the first call may need an encoder of its own.
+        JSONObject capabilities = CameraInfo.describe(context, cameraId);
         startEncoder();
         openCamera();
         float[] focal = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
@@ -158,7 +165,7 @@ final class CameraSession {
                 .put("exposure_ns", exposureNs)
                 .put("iso", iso)
                 .put("focal_length", focal != null && focal.length > 0 ? focal[0] : 0.0)
-                .put("capabilities", CameraInfo.describe(context, cameraId));
+                .put("capabilities", capabilities);
         out.write((hello + "\n").getBytes(StandardCharsets.UTF_8));
         new Thread(this::sendLoop, "twincam-send").start();
     }
@@ -178,10 +185,7 @@ final class CameraSession {
         }
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         if (mode.keepEvery > 1) {
-            if (Build.VERSION.SDK_INT < 31 || !codec.getSupportedVendorParameters().contains(DISPOSABLE_FRAMES)) {
-                throw new IOException("this phone can only do " + mode.sensorFps + " FPS, not " + fps);
-            }
-            f.setInteger(DISPOSABLE_FRAMES, 1);
+            f.setInteger(CameraInfo.DISPOSABLE_FRAMES, 1);
         }
         codec.setCallback(new EncoderCallback(), new Handler(codecThread.getLooper()));
         codec.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -221,17 +225,25 @@ final class CameraSession {
 
             @Override
             public void onDisconnected(CameraDevice d) {
-                ready.completeExceptionally(new IOException("camera disconnected"));
-                onBroken.run();
+                fail("camera disconnected");
             }
 
             @Override
             public void onError(CameraDevice d, int error) {
-                ready.completeExceptionally(new IOException("camera error " + error));
-                onBroken.run();
+                fail("camera error " + error);
+            }
+
+            private void fail(String reason) {
+                if (!ready.completeExceptionally(new IOException(reason)) && !ready.isCompletedExceptionally()) {
+                    onBroken.run(); // only when already streaming: it closes the connection that carries the reason
+                }
             }
         }, cameraHandler);
-        ready.get(6, TimeUnit.SECONDS);
+        try {
+            ready.get(6, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new IOException("camera did not open in 6 s");
+        }
     }
 
     private void createSession(CameraDevice d, CameraCaptureSession.StateCallback cb) throws CameraAccessException {
@@ -311,12 +323,17 @@ final class CameraSession {
             Long exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
             rollingShutterNs = skew == null ? 0 : skew;
-            if (batchClock != null && timestamp != null) {
-                batchClock.onBatch(timestamp, System.nanoTime());
+            if (timestamp == null) {
+                return;
             }
-            if (timestamp != null && exposure != null) {
+            long now = System.nanoTime();
+            long captured = sensorTime(timestamp, now);
+            if (batchClock != null) {
+                batchClock.onBatch(captured, now);
+            }
+            if (exposure != null) {
                 synchronized (exposures) {
-                    exposures.put(timestamp / 1000L, exposure);
+                    exposures.put(captured / 1000L, exposure);
                     while (exposures.size() > 128) {
                         exposures.removeAt(0);
                     }
@@ -417,13 +434,10 @@ final class CameraSession {
         byte[] prefix = key ? codecConfig : new byte[0];
         int size = prefix.length + info.size;
         long now = System.nanoTime();
-        long captured = info.presentationTimeUs * 1000L;
-        if (batchClock != null) {
-            long time = batchClock.next(now);
-            if (time == 0 || !key && isDisposable(data)) {
-                return;
-            }
-            captured = time;
+        long captured = batchClock != null
+                ? batchClock.next(now, key) : toMonotonic(info.presentationTimeUs * 1000L, now);
+        if (batchClock != null && (captured == 0 || !key && isDisposable(data))) {
+            return;
         }
         ByteBuffer b = ByteBuffer.allocate(HEADER_BYTES + size).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(FRAME_MAGIC);
@@ -433,7 +447,7 @@ final class CameraSession {
         b.putInt(seq++);
         b.putInt(size);
         long exposure = exposureOf(captured / 1000L);
-        b.putLong(toMonotonic(captured, now) + exposure / 2);
+        b.putLong(captured + exposure / 2);
         b.putLong(now);
         b.putInt((int) (exposure / 1000));
         b.putInt((int) (rollingShutterNs / 1000));
@@ -483,14 +497,33 @@ final class CameraSession {
         return exposureNs;
     }
 
-    /** Camera timestamps use either CLOCK_MONOTONIC or CLOCK_BOOTTIME depending on the phone; pick the plausible one. */
-    private static long toMonotonic(long timestampNs, long nowMonotonicNs) {
-        long bootOffset = SystemClock.elapsedRealtimeNanos() - System.nanoTime();
+    private static long bootOffset() {
+        long offset = 0;
+        long shortest = Long.MAX_VALUE;
+        for (int i = 0; i < 5; i++) { // another thread may run between two calls; the fastest try is the best one
+            long before = System.nanoTime();
+            long boot = SystemClock.elapsedRealtimeNanos();
+            long took = System.nanoTime() - before;
+            if (took < shortest) {
+                shortest = took;
+                offset = boot - before - took / 2;
+            }
+        }
+        return offset;
+    }
+
+    /** Converts SENSOR_TIMESTAMP. Android does the same for the frames it gives to an encoder. */
+    private long sensorTime(long timestampNs, long nowMonotonicNs) {
+        return bootTimestamps ? timestampNs - bootOffsetNs : toMonotonic(timestampNs, nowMonotonicNs);
+    }
+
+    /** For times of an undeclared clock, CLOCK_MONOTONIC or CLOCK_BOOTTIME depending on the phone: the plausible one. */
+    private long toMonotonic(long timestampNs, long nowMonotonicNs) {
         long ageMonotonic = nowMonotonicNs - timestampNs;
-        long ageBoot = ageMonotonic + bootOffset;
+        long ageBoot = ageMonotonic + bootOffsetNs;
         boolean monotonicOk = ageMonotonic >= 0 && ageMonotonic < 2_000_000_000L;
         boolean bootOk = ageBoot >= 0 && ageBoot < 2_000_000_000L;
-        return !monotonicOk && bootOk ? timestampNs - bootOffset : timestampNs;
+        return !monotonicOk && bootOk ? timestampNs - bootOffsetNs : timestampNs;
     }
 
     private void sendLoop() {

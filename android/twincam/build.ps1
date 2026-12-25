@@ -20,6 +20,8 @@ try {
     Invoke-Tool "$tools\aapt2.exe" @("link", "-I", $androidJar, "--manifest", "AndroidManifest.xml", "-o", "build\base.apk", "build\res.zip")
     $sources = Get-ChildItem src -Recurse -Filter *.java | ForEach-Object FullName
     Invoke-Tool "javac" (@("-nowarn", "-Xlint:-options", "-encoding", "UTF-8", "--release", "8", "-classpath", $androidJar, "-d", "build\classes") + $sources)
+    Invoke-Tool "javac" @("-encoding", "UTF-8", "-classpath", "build\classes", "-d", "build\test", "test\BatchClockTest.java")
+    Invoke-Tool "java" @("-classpath", "build\classes;build\test", "org.twinpose.cam.BatchClockTest")
     $classes = Get-ChildItem build\classes -Recurse -Filter *.class | ForEach-Object FullName
     Invoke-Tool "$tools\d8.bat" (@("--release", "--min-api", "26", "--lib", $androidJar, "--output", "build\dex") + $classes)
     Copy-Item build\base.apk build\unaligned.apk

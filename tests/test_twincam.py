@@ -9,13 +9,14 @@ import struct
 import threading
 import time
 from fractions import Fraction
+from typing import Callable
 
 import numpy as np
 import pytest
 
 from tracker_stage1.calibration import parse_camera_source
 from tracker_stage1.capture import LatestFrameCapture, TimestampedFrame
-from tracker_stage1 import twincam_usb
+from tracker_stage1 import capture, twincam_usb
 from tracker_stage1.twincam import (
     DEFAULT_CONFIG,
     DEFAULT_PORT,
@@ -160,18 +161,22 @@ def test_busy_consumer_gets_the_newest_exact_pair() -> None:
     assert age(_simulate_pairs(True, 120, 30, 2.0, busy_ms=20.0)) < 25.0
 
 
+def _bind_phone_port() -> tuple[socket.socket, socket.socket, int]:
+    while True:  # Windows reserves some UDP ports, so the number has to be free for both protocols
+        tcp = socket.create_server(("127.0.0.1", 0))
+        port = tcp.getsockname()[1]
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp.bind(("127.0.0.1", port))
+            return tcp, udp, port
+        except OSError:
+            tcp.close()
+            udp.close()
+
+
 class _FakePhone:
     def __init__(self, frames: int = 40) -> None:
-        while True:  # Windows reserves some UDP ports, so the number has to be free for both protocols
-            self.tcp = socket.create_server(("127.0.0.1", 0))
-            self.port = self.tcp.getsockname()[1]
-            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                self.udp.bind(("127.0.0.1", self.port))
-                break
-            except OSError:
-                self.tcp.close()
-                self.udp.close()
+        self.tcp, self.udp, self.port = _bind_phone_port()
         self.frames = frames
         self.config: dict[str, object] = {}
         self.capture_times: list[float] = []
@@ -325,3 +330,315 @@ def test_control_connection_changes_settings_during_a_stream() -> None:
         phone.close()
     assert phone.commands[0]["describe"] == 1
     assert phone.commands[1] == {"cmd": "set", "iso": 800}
+
+
+class _AppPhone:
+    """Follows StreamServer.java: any number of connections, and a new stream replaces the old one."""
+
+    def __init__(self, udp: bool = True, exposure_us: int = 10_000, latency_s: float = 0.0) -> None:
+        av = pytest.importorskip("av")
+        enc = av.CodecContext.create("libx264", "w")
+        enc.width, enc.height, enc.pix_fmt = 320, 240, "yuv420p"
+        enc.time_base = Fraction(1, 30)
+        enc.options = {"preset": "ultrafast", "tune": "zerolatency"}
+        image = av.VideoFrame.from_ndarray(np.zeros((240, 320, 3), dtype=np.uint8), format="bgr24")
+        self._key_frame = b"".join(bytes(p) for p in enc.encode(image.reformat(format="yuv420p")))
+        self.tcp, self._udp, self.port = _bind_phone_port()
+        self.url = f"twincam://127.0.0.1:{self.port}"
+        self.udp_answers = udp
+        self.protocol = 2
+        self.exposure_us = exposure_us
+        self.latency_s = latency_s
+        self.hello_delay_s = 0.0
+        self.requests: list[dict] = []
+        self.owner: socket.socket | None = None
+        self.settings: dict | None = None
+        self._lock = threading.Lock()
+        self._camera = threading.Lock()
+        threading.Thread(target=self._pings, daemon=True).start()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def __enter__(self) -> _AppPhone:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.tcp.close()
+        self._udp.close()
+        self.break_stream()
+
+    def streams(self) -> int:
+        return sum("role" not in r for r in self.requests)
+
+    def break_stream(self) -> None:
+        if self.owner is not None:
+            self._shut(self.owner)
+
+    @staticmethod
+    def _shut(conn: socket.socket) -> None:
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _pings(self) -> None:
+        while True:
+            try:
+                data, addr = self._udp.recvfrom(64)
+                if self.udp_answers:
+                    self._udp.sendto(data + struct.pack("<q", time.perf_counter_ns() + PHONE_CLOCK_AHEAD_NS), addr)
+            except ConnectionResetError:  # Windows: an earlier reader closed its socket
+                continue
+            except OSError:
+                return
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.tcp.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        try:
+            with conn, conn.makefile("rb") as lines:
+                request = json.loads(lines.readline())
+                self.requests.append(request)
+                role = request.get("role", "stream")
+                if role == "clock":
+                    while len(data := lines.read(16)) == 16:
+                        conn.sendall(data + struct.pack("<q", time.perf_counter_ns() + PHONE_CLOCK_AHEAD_NS))
+                elif role == "control":
+                    status = {"role": "control", "streaming": self.owner is not None}
+                    if self.settings is not None:
+                        status |= {"client": "10.0.0.9", "settings": self.settings}
+                    conn.sendall((json.dumps(status) + "\n").encode())
+                    lines.readline()
+                else:
+                    self._video(conn, request)
+        except OSError:
+            pass
+
+    def _video(self, conn: socket.socket, request: dict) -> None:
+        with self._lock:
+            self.break_stream()
+            self.owner = conn
+        with self._camera:
+            try:
+                time.sleep(self.hello_delay_s)
+                conn.sendall((json.dumps({"model": "fake", "protocol": self.protocol}) + "\n").encode())
+                self.settings = request
+                seq = 0
+                while True:
+                    stamp = int((time.perf_counter() - self.latency_s) * 1e9) + PHONE_CLOCK_AHEAD_NS
+                    header = struct.pack(
+                        "<IBBHIIqqII", 0x31435054, 1, 0, 0, seq, len(self._key_frame), stamp, stamp, self.exposure_us, 0
+                    )
+                    conn.sendall(header + self._key_frame)
+                    seq += 1
+                    time.sleep(0.01)
+            finally:
+                self.settings = None
+                with self._lock:
+                    if self.owner is conn:
+                        self.owner = None
+
+
+def _wait_until(condition: Callable[[], bool], timeout_s: float = 5.0) -> bool:
+    deadline = time.perf_counter() + timeout_s
+    while not condition():
+        if time.perf_counter() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def _next_frame(cap: LatestFrameCapture, timeout_s: float = 5.0) -> bool:
+    seen = cap.get_latest().frame_id
+    return _wait_until(lambda: cap.get_latest().frame_id > seen + 5, timeout_s)
+
+
+def test_second_program_does_not_fight_for_the_phone(capfd: pytest.CaptureFixture[str]) -> None:
+    with _AppPhone() as phone:
+        first = LatestFrameCapture(phone.url, label="first")
+        second = LatestFrameCapture(phone.url, label="second")  # the first connect may take the phone over
+        try:
+            time.sleep(2.0)
+            assert phone.streams() == 2
+            assert _next_frame(second)
+            assert second.read_failures == 0
+            assert "another program (10.0.0.9)" in capfd.readouterr().err
+            second.close()
+            assert _next_frame(first)  # the phone is free again
+            assert "free again" in capfd.readouterr().err
+        finally:
+            first.close()
+            second.close()
+
+
+@pytest.mark.parametrize("delay_s", [0.0, 0.2, 0.4])
+def test_waiting_program_leaves_the_phone_to_a_short_reconnect(
+    delay_s: float, capfd: pytest.CaptureFixture[str]
+) -> None:
+    with _AppPhone() as phone:
+        first = LatestFrameCapture(phone.url, label="first")
+        second = LatestFrameCapture(phone.url, label="second")
+        try:
+            time.sleep(1.2 + delay_s)
+            assert "waiting until it stops" in capfd.readouterr().err
+            owner = phone.settings["client_id"]
+            phone.break_stream()
+            time.sleep(1.5)
+            assert _next_frame(second)
+            assert phone.settings["client_id"] == owner
+        finally:
+            first.close()
+            second.close()
+
+
+def test_dead_connection_of_the_same_reader_is_replaced_at_once() -> None:
+    with _AppPhone() as phone:
+        cap = LatestFrameCapture(phone.url)
+        try:
+            # Wi-Fi went away: the PC gives up its socket, but the phone does not know and still streams to it.
+            lost_socket, cap._cap._sock = cap._cap._sock, None
+            old = phone.owner
+            started = time.perf_counter()
+            assert _wait_until(lambda: phone.owner not in (old, None), 1.5)
+            assert _next_frame(cap, 1.5)
+            assert time.perf_counter() - started < 1.5
+        finally:
+            cap.close()
+            lost_socket.close()
+
+
+def test_a_reader_with_the_same_id_or_none_does_not_block_a_reconnect() -> None:
+    with _AppPhone() as phone:
+        cap = TwinCamCapture(phone.url)
+        preview = None
+        try:
+            phone.settings = {"client_id": cap._client_id}
+            assert not cap._used_by_another_program()
+            preview = TwinCamCapture(phone.url, reconnect=False)  # TwinCam Control gives way to a tracker
+            assert preview.read()[0]
+            assert _wait_until(lambda: cap.read()[0])
+            assert not cap._waiting_for_phone
+        finally:
+            cap.release()
+            if preview is not None:
+                preview.release()
+
+
+def test_old_app_is_not_asked_who_is_streaming() -> None:
+    with _AppPhone() as phone:
+        phone.protocol = 1  # would take the question for a new video stream
+        cap = LatestFrameCapture(phone.url)
+        try:
+            phone.break_stream()
+            assert _next_frame(cap)
+            assert not any("role" in r for r in phone.requests)
+        finally:
+            cap.close()
+
+
+def test_clock_moves_to_tcp_when_udp_is_blocked() -> None:
+    with _AppPhone(udp=False, latency_s=0.095) as phone:
+        cap = TwinCamCapture(phone.url)
+        try:
+            assert cap.clock.ready
+            for _ in range(150):  # frames that queued up while the clock was being set
+                assert cap.read()[0]
+            assert cap.last_latency_ms == pytest.approx(95.0, abs=25.0)
+        finally:
+            cap.release()
+
+
+def test_clock_moves_to_tcp_when_udp_stops_later() -> None:
+    with _AppPhone() as phone:
+        cap = TwinCamCapture(phone.url)
+        try:
+            assert cap.clock.ready
+            assert phone.streams() == len(phone.requests) == 1
+            phone.udp_answers = False
+            assert _wait_until(lambda: {"role": "clock"} in phone.requests)
+            assert _wait_until(lambda: cap.clock.silent_s < 0.1)
+        finally:
+            cap.release()
+
+
+def test_missing_clock_is_reported_once(capfd: pytest.CaptureFixture[str]) -> None:
+    with _AppPhone(udp=False) as phone:
+        phone.protocol = 1  # no TCP clock either
+        cap = TwinCamCapture(phone.url)
+        try:
+            assert cap.read()[0]
+            assert capfd.readouterr().err == ""
+            cap._connected_s = 0.0  # long ago
+            for _ in range(3):
+                assert cap.read()[0]
+            err = capfd.readouterr().err
+            assert err.count("no answer to clock pings") == 1 and f"127.0.0.1:{phone.port}" in err
+        finally:
+            cap.release()
+
+
+def test_release_during_a_reconnect_leaves_no_stream_behind() -> None:
+    with _AppPhone() as phone:
+        cap = LatestFrameCapture(phone.url)
+        phone.hello_delay_s = 2.5
+        phone.break_stream()
+        assert _wait_until(lambda: phone.streams() == 2)
+        cap.close()
+        assert _wait_until(lambda: phone.owner is None)
+        assert cap._cap._sock is None
+
+
+def test_cancel_stops_waiting_for_the_app_over_usb(monkeypatch: pytest.MonkeyPatch) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        port = closed.getsockname()[1]
+    cancel = threading.Event()
+    monkeypatch.setattr(twincam_usb, "select_device", lambda serial: "AAA")
+    monkeypatch.setattr(twincam_usb, "forward", lambda serial, phone_port: port)
+    monkeypatch.setattr(twincam_usb, "start_app", lambda serial: cancel.set())
+    monkeypatch.setattr(socket, "create_connection", _refuse)
+    started = time.perf_counter()
+    with pytest.raises(ConnectionError, match="cancelled"):
+        Endpoint("twincam://usb").open(1.0, {}, cancel)
+    assert time.perf_counter() - started < 1.0
+
+
+def _refuse(*_args: object, **_kwargs: object) -> None:
+    raise ConnectionRefusedError("refused")
+
+
+def test_exposure_may_fill_a_long_sync_period() -> None:
+    with _AppPhone(exposure_us=38_400) as phone:
+        cap = TwinCamCapture(f"{phone.url}?sync_period_us=40000&exposure_ns=40000000")
+        try:
+            assert cap.read()[0]
+        finally:
+            cap.release()
+
+
+def test_only_unusable_frames_end_in_the_startup_timeout() -> None:
+    with _AppPhone(exposure_us=50_000) as phone:
+        started = time.perf_counter()
+        with pytest.raises(RuntimeError, match="returned no frames"):
+            LatestFrameCapture(phone.url, startup_timeout_s=1.5)
+        assert time.perf_counter() - started < 5.0
+        assert phone.streams() == 1  # the connection itself is fine
+
+
+@pytest.mark.parametrize(
+    ("error", "has_hint"),
+    [(ConnectionRefusedError("refused"), True), (RuntimeError("TwinCam: no 120 FPS"), False), (ValueError("bad"), False)],
+)
+def test_open_error_names_the_camera(monkeypatch: pytest.MonkeyPatch, error: Exception, has_hint: bool) -> None:
+    def fail(_url: str) -> None:
+        raise error
+
+    monkeypatch.setattr(capture, "TwinCamCapture", fail)
+    with pytest.raises(RuntimeError, match="'cam_b'.*10.0.0.2") as info:
+        LatestFrameCapture("twincam://10.0.0.2", label="cam_b")
+    assert str(error) in str(info.value)
+    assert ("Open TwinCam on that phone" in str(info.value)) == has_hint

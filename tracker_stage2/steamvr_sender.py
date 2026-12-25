@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 import numpy as np
 
@@ -20,6 +20,11 @@ from .rig import TrackerPose
 
 DEFAULT_STEAMVR_PIPE = r"\\.\pipe\SlimeVRDriver"
 VRBRIDGE_MAX_MESSAGE_SIZE = 1024
+# The driver resets the connection if it reads more than 8192 bytes at once, so do not enlarge the outgoing buffer.
+PIPE_OUT_BUFFER_SIZE = 8192
+# The driver reports every other SteamVR device about 500 times a second.
+PIPE_IN_BUFFER_SIZE = 65536
+CLOSE_GRACE_S = 0.2
 SLIMEVR_PROTOCOL_VERSION = 2
 
 # SlimeVR TrackerRole enum (src/TrackerRole.hpp)
@@ -337,8 +342,6 @@ if os.name == "nt":
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     _ERROR_IO_PENDING = 997
     _ERROR_PIPE_CONNECTED = 535
-    _ERROR_BROKEN_PIPE = 109
-    _ERROR_NO_DATA = 232
     _WAIT_OBJECT_0 = 0
     _WAIT_TIMEOUT = 258
     _WAIT_FAILED = 0xFFFFFFFF
@@ -378,9 +381,6 @@ if os.name == "nt":
 
     _kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED)]
     _kernel32.ConnectNamedPipe.restype = wintypes.BOOL
-
-    _kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
-    _kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
 
     _kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_OVERLAPPED)]
     _kernel32.CancelIoEx.restype = wintypes.BOOL
@@ -439,7 +439,10 @@ def is_named_pipe_available(pipe_name: str = DEFAULT_STEAMVR_PIPE) -> bool:
     """Return True if a Windows Named Pipe server is currently listening at pipe_name."""
     if os.name != "nt":
         return False
-    return os.path.exists(pipe_name)
+    # os.path.exists() would open the pipe and take the connection meant for the driver.
+    prefix = "\\\\.\\pipe\\"
+    wanted = pipe_name.lower().removeprefix(prefix)
+    return any(name.lower() == wanted for name in os.listdir(prefix))
 
 
 class SteamVRSlimeSender:
@@ -452,11 +455,15 @@ class SteamVRSlimeSender:
         manufacturer: str = "VRChatTracker",
         auto_start: bool = True,
         write_timeout_ms: int = 100,
+        on_driver_message: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
         self.pipe_name = str(pipe_name)
         self.dry_run = bool(dry_run)
         self.manufacturer = str(manufacturer)
         self.write_timeout_ms = max(10, int(write_timeout_ms))
+        # Called on the worker thread with (variant, fields) of each driver message; must not raise.
+        self.on_driver_message = on_driver_message
+        self._rx_buf = bytearray()
 
         self._lock = threading.Lock()
         self._stop_flag = False
@@ -510,12 +517,16 @@ class SteamVRSlimeSender:
         self._thread.start()
 
     def close(self) -> None:
-        """Signal disconnect and stop the background Named Pipe server thread cleanly."""
+        """Report the trackers as disconnected and stop the background Named Pipe server thread."""
         self._stop_flag = True
         if os.name == "nt" and _kernel32 is not None and self._stop_event is not None:
             _kernel32.SetEvent(self._stop_event)
         if self._thread is not None:
-            self._thread.join(timeout=1.5)
+            # The worker may still have to finish three writes: control, poses and the disconnect report.
+            self._thread.join(timeout=1.5 + 3.0 * self.write_timeout_ms / 1000.0)
+            if self._thread.is_alive():
+                self._log_error_rl("Pipe thread did not stop in time.", interval_s=0.0)
+                return  # it still uses the events below
             self._thread = None
         if os.name == "nt" and _kernel32 is not None:
             if self._stop_event is not None:
@@ -579,6 +590,8 @@ class SteamVRSlimeSender:
 
         with self._lock:
             self._desired_ids = desired_tuple
+            if self.connected:
+                self.packets_dropped += self._pending_msg_count  # replaced before the worker sent them
             self._pending_batch = batch if msg_count > 0 else None
             self._pending_msg_count = msg_count
             if batch:
@@ -596,6 +609,7 @@ class SteamVRSlimeSender:
             return {
                 "pipe_name": self.pipe_name,
                 "connected": bool(self.connected),
+                "ever_connected": bool(self._has_connected_once),  # still true in the summary written after close()
                 "packets_sent": int(self.packets_sent),
                 "frames_sent": int(self.frames_sent),
                 "packets_dropped": int(self.packets_dropped),
@@ -606,6 +620,24 @@ class SteamVRSlimeSender:
     # ------------------------------------------------------------------
     # Windows Overlapped Named Pipe internals (runs only on worker thread)
     # ------------------------------------------------------------------
+
+    def _finish_overlapped(
+        self,
+        h_pipe: wintypes.HANDLE,
+        ov: _OVERLAPPED,
+        timeout_ms: int,
+        stop_event: wintypes.HANDLE | None = None,
+    ) -> int | None:
+        """Wait for a pending operation and return its byte count, or None if it failed or was cancelled."""
+        events = [ov.hEvent] if stop_event is None else [ov.hEvent, stop_event]
+        handles = (wintypes.HANDLE * len(events))(*events)
+        if _kernel32.WaitForMultipleObjects(len(events), handles, False, timeout_ms) != _WAIT_OBJECT_0:
+            _kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
+        # Wait for the cancellation too: until then the kernel still writes into ov and the data buffer.
+        count = wintypes.DWORD(0)
+        if not _kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(count), True):
+            return None
+        return int(count.value)
 
     def _write_overlapped(self, h_pipe: wintypes.HANDLE, data: bytes) -> bool:
         if not data or _kernel32 is None:
@@ -626,56 +658,66 @@ class SteamVRSlimeSender:
             )
             if ok:
                 return int(written.value) == len(data)
-            err = ctypes.get_last_error()
-            if err != _ERROR_IO_PENDING:
+            if ctypes.get_last_error() != _ERROR_IO_PENDING:
                 return False
-
-            handles = (wintypes.HANDLE * 2)(self._stop_event, ov.hEvent)
-            wait_res = _kernel32.WaitForMultipleObjects(2, handles, False, self.write_timeout_ms)
-            if wait_res == _WAIT_OBJECT_0 + 1:
-                ok_res = _kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(written), False)
-                return bool(ok_res) and int(written.value) == len(data)
-
-            _kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
-            return False
+            # close() does not interrupt a write: half a message would spoil the disconnect report after it.
+            return self._finish_overlapped(h_pipe, ov, self.write_timeout_ms) == len(data)
         finally:
             _kernel32.CloseHandle(ov.hEvent)
 
     def _drain_incoming(self, h_pipe: wintypes.HANDLE) -> bool:
-        """Read and discard incoming SlimeVR driver messages so the pipe never stalls."""
+        """Read everything the SlimeVR driver has sent so its writes never stall. False if the driver is gone."""
         if _kernel32 is None:
             return False
-        avail = wintypes.DWORD(0)
-        if not _kernel32.PeekNamedPipe(h_pipe, None, 0, None, ctypes.byref(avail), None):
-            err = ctypes.get_last_error()
-            if err in (_ERROR_BROKEN_PIPE, _ERROR_NO_DATA):
+        for _ in range(16):  # bounded, so that a flood cannot hold back our poses
+            avail = wintypes.DWORD(0)
+            if not _kernel32.PeekNamedPipe(h_pipe, None, 0, None, ctypes.byref(avail), None):
                 return False
-            return True
-        if avail.value == 0:
-            return True
+            if avail.value == 0:
+                return True
+            data = self._read_overlapped(h_pipe, min(PIPE_IN_BUFFER_SIZE, int(avail.value)))
+            if data is None:
+                return False
+            if self.on_driver_message is not None:
+                self._dispatch_incoming(data)
+        return True
 
-        to_read = min(4096, int(avail.value))
-        buf = ctypes.create_string_buffer(to_read)
+    def _read_overlapped(self, h_pipe: wintypes.HANDLE, size: int) -> bytes | None:
         ov = _OVERLAPPED()
         ov.hEvent = _kernel32.CreateEventW(None, True, False, None)
         if not ov.hEvent:
-            return True
+            return None
         try:
-            read_bytes = wintypes.DWORD(0)
-            ok = _kernel32.ReadFile(h_pipe, buf, to_read, ctypes.byref(read_bytes), ctypes.byref(ov))
-            if not ok:
-                err = ctypes.get_last_error()
-                if err == _ERROR_IO_PENDING:
-                    wait_res = _kernel32.WaitForSingleObject(ov.hEvent, 20)
-                    if wait_res == _WAIT_OBJECT_0:
-                        _kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(read_bytes), False)
-                    else:
-                        _kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
-                elif err in (_ERROR_BROKEN_PIPE, _ERROR_NO_DATA):
-                    return False
-            return True
+            buf = ctypes.create_string_buffer(size)
+            count = wintypes.DWORD(0)
+            if _kernel32.ReadFile(h_pipe, buf, size, ctypes.byref(count), ctypes.byref(ov)):
+                return buf.raw[: count.value]
+            if ctypes.get_last_error() != _ERROR_IO_PENDING:
+                return None
+            done = self._finish_overlapped(h_pipe, ov, 20)
+            return None if done is None else buf.raw[:done]
         finally:
             _kernel32.CloseHandle(ov.hEvent)
+
+    def _dispatch_incoming(self, data: bytes) -> None:
+        """Pass complete driver messages to on_driver_message; keep an unfinished one for the next read."""
+        self._rx_buf += data
+        while len(self._rx_buf) >= 4:
+            (size,) = struct.unpack_from("<I", self._rx_buf)
+            if not 4 <= size <= VRBRIDGE_MAX_MESSAGE_SIZE:
+                self._log_error_rl(f"Unexpected message size from the driver: {size}")
+                self._rx_buf.clear()
+                return
+            if len(self._rx_buf) < size:
+                return
+            payload = bytes(self._rx_buf[4:size])
+            del self._rx_buf[:size]
+            try:
+                variant, fields = decode_protobuf_message(payload)
+            except ValueError as exc:
+                self._log_error_rl(f"Unreadable message from the driver: {exc}")
+                continue
+            self.on_driver_message(variant, fields)
 
     def _wait_for_connect(self, h_pipe: wintypes.HANDLE) -> bool:
         if _kernel32 is None or self._stop_event is None:
@@ -694,15 +736,7 @@ class SteamVRSlimeSender:
             if err != _ERROR_IO_PENDING:
                 self._log_error_rl(f"ConnectNamedPipe failed (winerr={err})")
                 return False
-
-            handles = (wintypes.HANDLE * 2)(self._stop_event, ov.hEvent)
-            wait_res = _kernel32.WaitForMultipleObjects(2, handles, False, 0xFFFFFFFF)
-            if wait_res == _WAIT_OBJECT_0 + 1:
-                dummy = wintypes.DWORD(0)
-                return bool(_kernel32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(dummy), False))
-
-            _kernel32.CancelIoEx(h_pipe, ctypes.byref(ov))
-            return False
+            return self._finish_overlapped(h_pipe, ov, 0xFFFFFFFF, self._stop_event) is not None
         finally:
             _kernel32.CloseHandle(ov.hEvent)
 
@@ -717,8 +751,8 @@ class SteamVRSlimeSender:
                 _PIPE_ACCESS_DUPLEX | _FILE_FLAG_OVERLAPPED,
                 _PIPE_TYPE_BYTE | _PIPE_READMODE_BYTE | _PIPE_WAIT,
                 4,
-                8192,
-                8192,
+                PIPE_OUT_BUFFER_SIZE,
+                PIPE_IN_BUFFER_SIZE,
                 0,
                 None,
             )
@@ -739,10 +773,12 @@ class SteamVRSlimeSender:
                     self.connected = True
                 print(f"[steamvr] Connected -> {self.pipe_name}")
 
+                self._rx_buf.clear()
                 registered_ids: set[str] = set()
                 handles = (wintypes.HANDLE * 2)(self._stop_event, self._wake_event)
 
-                while not self._stop_flag:
+                while True:
+                    stopping = self._stop_flag
                     if not self._drain_incoming(h_pipe):
                         break
 
@@ -752,6 +788,9 @@ class SteamVRSlimeSender:
                         msg_count = self._pending_msg_count
                         self._pending_batch = None
                         self._pending_msg_count = 0
+                    if stopping:
+                        # Only report every tracker as disconnected; a pose after that would revive it.
+                        desired, batch, msg_count = set(), None, 0
 
                     # Register newly requested trackers and mark removed trackers disconnected
                     control_frames: list[bytes] = []
@@ -789,6 +828,8 @@ class SteamVRSlimeSender:
                     if control_frames:
                         t_w0 = time.perf_counter()
                         if not self._write_overlapped(h_pipe, b"".join(control_frames)):
+                            with self._lock:
+                                self.packets_dropped += msg_count
                             break
                         with self._lock:
                             self.packets_sent += len(control_frames)
@@ -807,21 +848,13 @@ class SteamVRSlimeSender:
                             self.frames_sent += 1
                             self.last_send_ms = (time.perf_counter() - t_w0) * 1000.0
 
-                    wait_res = _kernel32.WaitForMultipleObjects(2, handles, False, 50)
-                    if wait_res == _WAIT_OBJECT_0:
-                        # Stop requested: mark active trackers disconnected before closing
-                        if registered_ids:
-                            bye = [
-                                frame_bridge_message(
-                                    encode_tracker_status(TRACKER_SPECS[tid].tracker_id, STATUS_DISCONNECTED)
-                                )
-                                for tid in sorted(registered_ids)
-                                if tid in TRACKER_SPECS
-                            ]
-                            if bye:
-                                self._write_overlapped(h_pipe, b"".join(bye))
+                    if stopping:
+                        # Give the driver time to read the report: closing the pipe can make it drop unread data.
+                        deadline = time.monotonic() + CLOSE_GRACE_S
+                        while control_frames and time.monotonic() < deadline and self._drain_incoming(h_pipe):
+                            time.sleep(0.01)
                         break
-                    if wait_res == _WAIT_FAILED:
+                    if _kernel32.WaitForMultipleObjects(2, handles, False, 50) == _WAIT_FAILED:
                         break
             finally:
                 with self._lock:
@@ -829,5 +862,5 @@ class SteamVRSlimeSender:
                     self.connected = False
                 if was_conn and not self._stop_flag:
                     self._log_error_rl(f"Pipe disconnected ({self.pipe_name}); waiting for SteamVR reconnect...")
-                _kernel32.DisconnectNamedPipe(h_pipe)
+                # No DisconnectNamedPipe: it always discards what the driver has not read yet.
                 _kernel32.CloseHandle(h_pipe)

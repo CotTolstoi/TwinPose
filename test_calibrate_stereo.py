@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -15,6 +19,8 @@ from calibrate_stereo import (
     create_charuco_detector,
     detect_charuco,
     is_valid_stereo_pair,
+    main,
+    mono_result_doubts,
     solve_mono_calibration,
     solve_stereo_calibration,
     write_calibration_toml,
@@ -307,6 +313,133 @@ class TestCalibrateStereo(unittest.TestCase):
         self.assertLess(stereo_res["reprojection_error_cam_a_px"], 1.0)
         self.assertLess(stereo_res["reprojection_error_cam_b_px"], 1.0)
         self.assertLessEqual(abs(stereo_res["separation_mm"] - 1460.0), 10.0)
+
+
+def _mono_views(max_tilt_deg: float, distance_mm: tuple[float, float], n: int = 25) -> list[np.ndarray]:
+    """Corners of a board held in front of a 1280x720 camera with fx=970, with 0.25 px of noise."""
+    board, _ = create_charuco_detector(BoardConfig())
+    obj = board.getChessboardCorners().astype(np.float64)
+    K = np.array([[970.0, 0.0, 639.5], [0.0, 970.0, 359.5], [0.0, 0.0, 1.0]])
+    rng = np.random.default_rng(3)
+    views = []
+    for _ in range(n):
+        axis = rng.uniform(0.0, 2.0 * math.pi)
+        tilt = math.radians(rng.uniform(0.2, 1.0) * max_tilt_deg)
+        z = rng.uniform(*distance_mm)
+        R, _ = cv2.Rodrigues(np.array([math.cos(axis), math.sin(axis), 0.0]) * tilt)
+        t = np.array([rng.uniform(-0.3, 0.3) * z, rng.uniform(-0.15, 0.15) * z, z]) - R @ obj.mean(axis=0)
+        proj, _ = cv2.projectPoints(obj, cv2.Rodrigues(R)[0], t, K, np.zeros(5))
+        views.append((proj.reshape(-1, 2) + rng.normal(0.0, 0.25, (len(obj), 2))).astype(np.float32))
+    return views
+
+
+GOOD_VIEWS = _mono_views(40.0, (400.0, 1200.0))
+FLAT_VIEWS = _mono_views(4.0, (400.0, 1200.0))
+FAR_VIEWS = _mono_views(30.0, (1800.0, 2300.0))
+
+
+def _intrinsics(fx: float, source: str = "http://phone.test:8080/video", size: tuple[int, int] = (1280, 720)) -> dict:
+    K = [[fx, 0.0, (size[0] - 1) / 2], [0.0, fx, (size[1] - 1) / 2], [0.0, 0.0, 1.0]]
+    return {"size": list(size), "matrix": K, "distortions": [0.0] * 5, "source": source}
+
+
+class TestMonoGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "intrinsics.json"
+
+    def _run(
+        self,
+        views: list[np.ndarray],
+        previous: dict | None = None,
+        answer: str = "",
+        source: str = "http://phone.test:8080/video",
+        flags: tuple[str, ...] = (),
+    ) -> tuple[int, str]:
+        """Run the mono command on prepared corners; answer is the key pressed in the confirmation window."""
+        if previous is not None:
+            self.path.write_text(json.dumps({"111f": previous, "0002": {"kept": 1}}), encoding="utf-8")
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cap = mock.Mock(actual_width=1280, actual_height=720)
+        cap.read.return_value = (True, frame)
+        keys = [ord(" ")] * len(views) + [ord(c) for c in answer]
+        log = io.StringIO()
+        with (
+            mock.patch("calibrate_stereo.LatestFrameCapture", return_value=cap),
+            mock.patch("calibrate_stereo.detect_charuco", side_effect=[(v, np.arange(8, dtype=np.int32)) for v in views]),
+            mock.patch.multiple(
+                "calibrate_stereo.cv2",
+                namedWindow=mock.DEFAULT,
+                resizeWindow=mock.DEFAULT,
+                imshow=mock.DEFAULT,
+                destroyAllWindows=mock.DEFAULT,
+                getWindowProperty=mock.Mock(return_value=1.0),
+                waitKey=mock.Mock(side_effect=keys),  # any further question fails the test
+            ),
+            contextlib.redirect_stdout(log),
+        ):
+            code = main(["mono", "--cam", "a", "--source", source, "--out", str(self.path), *flags])
+        return code, log.getvalue()
+
+    def _saved_fx(self) -> float:
+        return json.loads(self.path.read_text(encoding="utf-8"))["111f"]["fx"]
+
+    def test_good_views_are_saved_without_a_question(self) -> None:
+        code, log = self._run(GOOD_VIEWS)
+        self.assertEqual(code, 0, log)
+        self.assertAlmostEqual(self._saved_fx(), 970.0, delta=30.0)
+        code, log = self._run(GOOD_VIEWS, _intrinsics(907.0))
+        self.assertEqual(code, 0, log)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["0002"], {"kept": 1})
+
+    def test_far_from_previous_needs_confirmation(self) -> None:
+        for previous_fx in (615.0, 2036.0):
+            code, log = self._run(GOOD_VIEWS, _intrinsics(previous_fx), answer="n")
+            self.assertEqual(code, 1)
+            self.assertIn(f"fx={previous_fx:.0f} px saved before", log)
+            self.assertIn("NOT saved", log)
+            self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["111f"], _intrinsics(previous_fx))
+            self.assertEqual(list(self.path.parent.glob("*.bak")), [])
+
+        code, _ = self._run(GOOD_VIEWS, _intrinsics(615.0), answer="xy")
+        self.assertEqual(code, 0)
+        self.assertAlmostEqual(self._saved_fx(), 970.0, delta=30.0)
+        self.assertEqual(len(list(self.path.parent.glob("*.bak"))), 1)
+
+        code, log = self._run(GOOD_VIEWS, _intrinsics(615.0), flags=("--force",))
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING", log)
+
+    def test_flat_or_distant_views_need_confirmation(self) -> None:
+        for views in (FLAT_VIEWS, FAR_VIEWS):
+            code, log = self._run(views, answer="n")
+            self.assertEqual(code, 1)
+            self.assertIn("do not determine the focal length", log)
+            self.assertFalse(self.path.exists())
+
+    def test_previous_value_is_compared_at_the_same_zoom_and_rate(self) -> None:
+        url = "twincam://phone.test:8090"
+        zoomed = _intrinsics(1940.0, f"{url}?zoom=2")
+        self.assertEqual(self._run(GOOD_VIEWS, zoomed, source=url)[0], 0)  # 970 at zoom 1
+        self.assertEqual(self._run(GOOD_VIEWS, _intrinsics(970.0, f"{url}?zoom=2"), "n", source=url)[0], 1)
+        # Phones crop differently above 30 FPS, so there is nothing to compare with.
+        fast = _intrinsics(1500.0, f"{url}?fps=120")
+        self.assertEqual(self._run(GOOD_VIEWS, fast, source=url)[0], 0)
+        self.assertEqual(self._run(GOOD_VIEWS, _intrinsics(1500.0, size=(640, 480)))[0], 0)
+
+    def test_values_from_the_real_rig(self) -> None:
+        def doubts(previous_fx: float, fx: float, dfov: float) -> list[str]:
+            res = {
+                "size": [1280, 720], "fx": fx, "fx_std_pct": 1.0, "dfov_deg": dfov,
+                "name": "111f", "index": 0, "source": "http://phone.test:8080/video",
+            }  # fmt: skip
+            return mono_result_doubts(res, _intrinsics(previous_fx))
+
+        self.assertEqual(len(doubts(985.36, 614.72, 100.13)), 1)
+        self.assertEqual(len(doubts(906.67, 2036.01, 39.66)), 1)
+        for previous_fx, fx, dfov in ((985.36, 934.53, 76.32), (906.67, 1035.11, 70.70), (1035.11, 1006.92, 72.20)):
+            self.assertEqual(doubts(previous_fx, fx, dfov), [])
 
 
 if __name__ == "__main__":

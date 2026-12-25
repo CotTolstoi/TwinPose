@@ -6,6 +6,8 @@ import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
 import android.os.Build;
 import android.util.Range;
 import android.util.Size;
@@ -14,10 +16,13 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.util.Arrays;
 
 /** What a camera can do: the settings offered to the PC and the way each frame rate is reached. */
 final class CameraInfo {
+    /** Makes every second frame unused by later ones, so that it can be left out. The encoder then invents timestamps. */
+    static final String DISPOSABLE_FRAMES = "vendor.mtk.ext.venc.smvr.feature-on";
     private static final int NORMAL_FPS = 30;
     /** 240 FPS is listed by a phone whose sensor only does 120, and asking for it crashes the camera service. */
     private static final int MEDIATEK_MAX_FPS = 120;
@@ -44,6 +49,8 @@ final class CameraInfo {
         }
     }
 
+    private static Boolean skipsFrames;
+
     private CameraInfo() {
     }
 
@@ -65,7 +72,27 @@ final class CameraInfo {
             return new Mode(FastMode.CONSTRAINED, fps, 1, 1);
         }
         batch = mediatekBatch(ch, width, height, fps * 2);
-        return batch > 0 ? new Mode(FastMode.MEDIATEK, fps * 2, batch, 2) : null;
+        return batch > 0 && encoderSkipsFrames() ? new Mode(FastMode.MEDIATEK, fps * 2, batch, 2) : null;
+    }
+
+    /** Asked once: it takes an encoder instance to find out. */
+    private static synchronized boolean encoderSkipsFrames() {
+        if (skipsFrames == null) {
+            if (Build.VERSION.SDK_INT < 31) {
+                return false;
+            }
+            try {
+                MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                try {
+                    skipsFrames = codec.getSupportedVendorParameters().contains(DISPOSABLE_FRAMES);
+                } finally {
+                    codec.release();
+                }
+            } catch (IOException e) {
+                return false;
+            }
+        }
+        return skipsFrames;
     }
 
     private static boolean constrained(CameraCharacteristics ch, Size size, Range<Integer> wanted) {
