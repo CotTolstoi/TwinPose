@@ -1,0 +1,32 @@
+{
+  "tuned_at": "2026-12-25",
+  "note": "Evening room light. 10 ms = no 50 Hz flicker bands and half the motion blur of 20 ms. Settings are applied in the listed order.",
+  "cameras": {
+    "cam_a": {
+      "url": "http://192.168.31.5:8080",
+      "settings": {
+        "video_size": "1280x720",
+        "quality": "65",
+        "antibanding": "50hz",
+        "focusmode": "off",
+        "focus_distance": "0.30",
+        "manual_sensor": "on",
+        "exposure_ns": "10000000",
+        "iso": "6400"
+      }
+    },
+    "cam_b": {
+      "url": "http://192.168.31.252:8080",
+      "settings": {
+        "video_size": "1280x720",
+        "quality": "65",
+        "antibanding": "50hz",
+        "focusmode": "off",
+        "focus_distance": "0.30",
+        "manual_sensor": "on",
+        "exposure_ns": "10000000",
+        "iso": "3200"
+      }
+    }
+  }
+}

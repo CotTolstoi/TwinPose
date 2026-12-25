@@ -106,9 +106,9 @@ class LauncherConfig:
     profile: str = "3pt"
     pose_mode: str = "balanced"
     smooth_preset: str = "balanced"
-    roi_pad: float = 0.45
+    roi_pad: float = 0.30
     roi_min_joints: int = 6
-    redetect_interval: int = 45
+    redetect_interval: int = 0
     min_score: float = 0.35
     max_reproj_px: float = 12.0
     max_jump_m: float = 0.45

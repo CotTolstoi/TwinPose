@@ -23,6 +23,7 @@ from tracker_stage1.calibration import (
 )
 from tracker_stage1.capture import CameraStream
 from tracker_stage1.pose_estimator import POSE_MODES
+from tracker_stage1.twincam import is_twincam_url
 from tracker_stage2.alignment import (
     TposeCalibrator,
     WorldAlignment,
@@ -32,6 +33,7 @@ from tracker_stage2.alignment import (
 from tracker_stage2.filtering import (
     SMOOTH_PRESET_CYCLE,
     SMOOTH_PRESETS,
+    MotionPredictor,
     SkeletonFilter,
     extract_single_view_rays,
 )
@@ -44,9 +46,10 @@ from tracker_stage2.gestures import AudioFeedback, GestureHudState, MacroGesture
 from tracker_stage2.osc_sender import VRChatOSCSender
 from tracker_stage2.replay import RawStreamRecorder, RawStreamReplayer
 from tracker_stage2.rig import PROFILE_CYCLE, TRACKER_PROFILES, VRChatRigSynthesizer
+from tracker_stage2.pose_batch import POSE_TTA_MODES
 from tracker_stage2.roi_pose_tracker import RoiPoseTracker
 from tracker_stage2.steamvr_sender import DEFAULT_STEAMVR_PIPE, SteamVRSlimeSender
-from tracker_stage2.sync_engine import FreshASyncBuffer, SyncBuffer
+from tracker_stage2.sync_engine import FreshASyncBuffer, KeypointTimeAligner, SyncBuffer
 from tracker_stage2.telemetry_stage2 import Stage2Telemetry
 from tracker_stage2.video_session import DualVideoReader, DualVideoRecorder
 from tracker_stage2.viewer_stage2 import Stage2Viewer
@@ -91,7 +94,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sync-mode", choices=("fresh_a", "latest_b"), default="fresh_a", help="Frame sync pairing mode (default: fresh_a)")
     parser.add_argument("--roi-pad", type=float, default=0.30, help="Skeleton ROI padding ratio (default: 0.30)")
     parser.add_argument("--roi-min-joints", type=int, default=6, help="Min valid joints to keep ROI tracking (default: 6)")
-    parser.add_argument("--redetect-interval", type=int, default=45, help="Periodic YOLOX redetect frames; 0 = only on loss/lower-body guard (default: 45)")
+    parser.add_argument("--pose-tta", choices=POSE_TTA_MODES, default="full", help="Average a mirrored (flip) and a tighter (full) crop per camera; off = fastest, always off on CPU (default: full)")
+    parser.add_argument("--redetect-interval", type=int, default=0, help="Periodic YOLOX redetect frames; 0 = only on loss/lower-body guard (default: 0)")
     parser.add_argument("--profile", choices=tuple(TRACKER_PROFILES), default="3pt", help="VRChat tracker profile (default: 3pt)")
     parser.add_argument("--smooth-preset", choices=tuple(SMOOTH_PRESETS), default="balanced", help="Smoothing preset (default: balanced)")
     parser.add_argument("--head-align", choices=("none", "pulse", "continuous"), default="pulse", help="VRChat head alignment mode (default: pulse)")
@@ -103,6 +107,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sole-offset-mm", type=float, default=20.0, help="Shoe sole thickness below heel/toe in mm (default: 20.0)")
     parser.add_argument("--scale-factor", type=float, default=1.0, help="Unity world scale multiplier (default: 1.0)")
     parser.add_argument("--max-jump-m", type=float, default=0.28, help="Kinematic single-step jump gate in meters (default: 0.28)")
+    parser.add_argument("--predict-ms", type=float, default=0.0, help="Extrapolate fast joints this far ahead to offset camera latency; 0 = off, try 30-50 (default: 0)")
     parser.add_argument("--max-hold-ms", type=float, default=150.0, help="Short occlusion hold duration in ms (default: 150.0)")
     parser.add_argument("--bone-length-tol", type=float, default=0.08, help="Kinematic bone-length constraint tolerance ratio; < 0 disables (default: 0.08)")
     parser.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds; 0 = until quit (default: 0)")
@@ -629,6 +634,15 @@ def run_live(args: argparse.Namespace) -> int:
         cam_a, cam_b = cameras[0], cameras[1]
         src_a = args.cam0 if args.cam0 is not None else cam_a.effective_source
         src_b = args.cam1 if args.cam1 is not None else cam_b.effective_source
+        # TwinCam frames carry true capture times in one clock, so there is no delay left to compensate.
+        if video_reader is not None:
+            exact_sync = bool(video_reader.meta.get("exact_timestamps", False))
+        else:
+            exact_sync = is_twincam_url(src_a) and is_twincam_url(src_b)
+        sync_delay_ms = 0.0 if exact_sync else float(args.cam_a_delay_ms)
+        if exact_sync and video_reader is None:
+            print("[sync] Exact capture timestamps (TwinCam): --cam-a-delay-ms is not used")
+        time_aligner = KeypointTimeAligner(min_score=args.min_score) if exact_sync else None
         cal_meta = _read_cal_metadata(cal_path)
         cam_sep_mm = float(np.linalg.norm(cam_a.world_position - cam_b.world_position))
         cal_meta.setdefault("separation_mm", cam_sep_mm)
@@ -654,6 +668,7 @@ def run_live(args: argparse.Namespace) -> int:
             roi_min_joints=args.roi_min_joints,
             redetect_interval=args.redetect_interval,
             allow_cpu=args.allow_cpu,
+            pose_tta=args.pose_tta,
         )
         providers = tracker.active_providers
         print(f"[ort] Active providers -> detector: {providers['detector']} | pose: {providers['pose']}")
@@ -661,6 +676,7 @@ def run_live(args: argparse.Namespace) -> int:
         # Warm up ORT GPU kernels
         dummy_a = np.zeros((cam_a.height, cam_a.width, 3), dtype=np.uint8)
         _ = tracker.infer(rotate_image(dummy_a, args.cam_a_rotate), camera_key="warmup")
+        tracker.warmup(cam_a.width, cam_a.height)
         tracker.reset_camera("warmup")
         tracker.roi_hits.clear()
         tracker.yolox_calls.clear()
@@ -692,6 +708,7 @@ def run_live(args: argparse.Namespace) -> int:
             bone_lengths_m=alignment.bone_lengths_m if alignment is not None else None,
             bone_length_tol=args.bone_length_tol,
         )
+        predictor = MotionPredictor(lead_ms=args.predict_ms)
         rig = VRChatRigSynthesizer(preset=args.smooth_preset)
         use_steamvr = args.tracker_backend == "steamvr"
         steamvr = (
@@ -728,7 +745,8 @@ def run_live(args: argparse.Namespace) -> int:
                 alignment_path=align_path,
                 meta={
                     "sync_mode": args.sync_mode,
-                    "cam_a_delay_ms": float(args.cam_a_delay_ms),
+                    "cam_a_delay_ms": sync_delay_ms,
+                    "exact_timestamps": exact_sync,
                     "max_sync_err_ms": float(args.max_sync_err_ms),
                     "cam_a_rotate": args.cam_a_rotate,
                     "cam_b_rotate": args.cam_b_rotate,
@@ -742,7 +760,7 @@ def run_live(args: argparse.Namespace) -> int:
             profile=str(args.profile),
             smooth_preset=str(args.smooth_preset),
             osc_enabled=True,
-            delay_ms=float(args.cam_a_delay_ms),
+            delay_ms=sync_delay_ms,
         )
         if args.web_remote:
             web_remote = WebRemoteServer(
@@ -842,9 +860,13 @@ def run_live(args: argparse.Namespace) -> int:
                 img_a_rot = cached_a_img if cached_a_img is not None else rotate_image(frame_a.image, args.cam_a_rotate)
                 infer_a_ms = 0.0
                 cam_a_cached = True
+                img_b_rot = rotate_image(frame_b.image, args.cam_b_rotate)
+                pose_b = tracker.infer(img_b_rot, camera_key="cam_b")
             else:
                 img_a_rot = rotate_image(frame_a.image, args.cam_a_rotate)
-                pose_a = tracker.infer(img_a_rot, camera_key="cam_a")
+                img_b_rot = rotate_image(frame_b.image, args.cam_b_rotate)
+                pair_poses = tracker.infer_batch({"cam_a": img_a_rot, "cam_b": img_b_rot})
+                pose_a, pose_b = pair_poses["cam_a"], pair_poses["cam_b"]
                 kpts_a_raw = unrotate_points(pose_a.keypoints, cam_a.width, cam_a.height, args.cam_a_rotate)
                 cached_a_id = frame_a.frame_id
                 cached_a_pose = pose_a
@@ -853,9 +875,10 @@ def run_live(args: argparse.Namespace) -> int:
                 infer_a_ms = pose_a.infer_ms
                 cam_a_cached = False
 
-            img_b_rot = rotate_image(frame_b.image, args.cam_b_rotate)
-            pose_b = tracker.infer(img_b_rot, camera_key="cam_b")
             kpts_b_raw = unrotate_points(pose_b.keypoints, cam_b.width, cam_b.height, args.cam_b_rotate)
+
+            if time_aligner is not None:
+                kpts_b_raw = time_aligner.align(kpts_b_raw, pose_b.scores, pair.frame_b.ts, pair.frame_a.ts)
 
             t_dlt0 = time.perf_counter()
             tri = triangulate_keypoints(
@@ -870,7 +893,7 @@ def run_live(args: argparse.Namespace) -> int:
             )
             dlt_ms = (time.perf_counter() - t_dlt0) * 1000.0
 
-            frame_ts = float(pair.frame_a.ts) if video_reader is not None else time.perf_counter()
+            frame_ts = float(pair.frame_a.ts) if video_reader is not None or exact_sync else time.perf_counter()
             if video_reader is not None:
                 osc.poll_input_pulses(now_s=frame_ts)
             if recorder is not None:
@@ -882,6 +905,7 @@ def run_live(args: argparse.Namespace) -> int:
                 alignment.save(align_path)
                 skel_filter.set_bone_lengths(alignment.bone_lengths_m)
                 skel_filter.reset()
+                predictor.reset()
                 rig.reset()
                 if blender_rig is not None:
                     blender_rig.reset()
@@ -918,8 +942,9 @@ def run_live(args: argparse.Namespace) -> int:
                 unity_valid = filt.valid
                 rejected_outliers = filt.rejected_outliers
                 held_joints = filt.held_joints
+                out_pts_m = predictor.update(filt.points_3d_m, filt.valid, frame_ts)
                 poses = rig.synthesize(
-                    filt.points_3d_m,
+                    out_pts_m,
                     filt.valid,
                     frame_ts,
                     profile=ctrl_state.profile,
@@ -951,13 +976,13 @@ def run_live(args: argparse.Namespace) -> int:
                         )
                 if blender_sender is not None and blender_rig is not None:
                     blender_poses = blender_rig.synthesize(
-                        filt.points_3d_m,
+                        out_pts_m,
                         filt.valid,
                         frame_ts,
                         profile="8pt",
                         include_head=True,
                     )
-                    blender_sender.send_frame(frame_ts, filt.points_3d_m, filt.valid, blender_poses)
+                    blender_sender.send_frame(frame_ts, out_pts_m, filt.valid, blender_poses)
 
             fro_ms = (time.perf_counter() - t_fro0) * 1000.0
 

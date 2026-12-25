@@ -166,17 +166,17 @@ def test_version_and_defaults() -> None:
     cfg = tl.LauncherConfig()
     assert cfg.profile == "3pt"
     assert cfg.allow_cpu is False
-    assert cfg.redetect_interval == 45
+    assert cfg.redetect_interval == 0
 
 
-def test_tracking_command_redetect_interval_default_and_zero() -> None:
+def test_tracking_command_redetect_interval_default_and_explicit() -> None:
     cmd_default = tl.build_tracking_command(tl.LauncherConfig(), python_exe="python")
     idx_default = cmd_default.index("--redetect-interval")
-    assert cmd_default[idx_default + 1] == "45"
+    assert cmd_default[idx_default + 1] == "0"
 
-    cmd_zero = tl.build_tracking_command(tl.LauncherConfig(redetect_interval=0), python_exe="python")
-    idx_zero = cmd_zero.index("--redetect-interval")
-    assert cmd_zero[idx_zero + 1] == "0"
+    cmd_45 = tl.build_tracking_command(tl.LauncherConfig(redetect_interval=45), python_exe="python")
+    idx_45 = cmd_45.index("--redetect-interval")
+    assert cmd_45[idx_45 + 1] == "45"
 
 
 def test_tracking_command_allow_cpu_flag() -> None:

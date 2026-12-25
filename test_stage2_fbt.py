@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import socket
@@ -19,7 +20,7 @@ import numpy as np
 
 from tracker_stage1.calibration import BONE_PAIRS, load_calibration, triangulate_keypoints
 from tracker_stage2.alignment import WorldAlignment, compute_tpose_alignment
-from tracker_stage2.filtering import QuaternionOneEuroFilter, SkeletonFilter
+from tracker_stage2.filtering import SMOOTH_PRESETS, MotionPredictor, QuaternionOneEuroFilter, SkeletonFilter
 from tracker_stage2.gestures import AudioFeedback, MacroGestureDetector
 from tracker_stage2.math_unity import (
     euler_zxy_to_rotmat,
@@ -853,7 +854,7 @@ class TestStage2FBT(unittest.TestCase):
     def _make_mocked_roi_tracker(
         self,
         *,
-        redetect_interval: int = 45,
+        redetect_interval: int = 0,
         lower_missing_frames: int = 3,
         height_shrink_ratio: float = 0.60,
         lower_redetect_cooldown: int = 15,
@@ -1043,15 +1044,16 @@ class TestStage2FBT(unittest.TestCase):
         self.assertGreaterEqual(stats["forced_lower_redetects"], 2)
         self.assertGreater(stats["roi_hit_rate"], 0.90)
 
-    def test_17_redetect_interval_default_45_and_explicit_zero(self) -> None:
+    def test_17_redetect_interval_default_zero_and_explicit_45(self) -> None:
         import run_stage2_fbt
 
-        # CLI default is 45 and explicit 0 is preserved
-        self.assertEqual(run_stage2_fbt.parse_args([]).redetect_interval, 45)
-        self.assertEqual(run_stage2_fbt.parse_args(["--redetect-interval", "0"]).redetect_interval, 0)
+        # CLI and RoiPoseTracker default to 0; an explicit 45 is preserved
+        self.assertEqual(run_stage2_fbt.parse_args([]).redetect_interval, 0)
+        self.assertEqual(run_stage2_fbt.parse_args(["--redetect-interval", "45"]).redetect_interval, 45)
+        self.assertEqual(inspect.signature(RoiPoseTracker).parameters["redetect_interval"].default, 0)
 
-        # RoiPoseTracker default is 45 and fires periodic YOLOX on frame 45
-        tracker_45, fake_det_45, fake_pose_45 = self._make_mocked_roi_tracker()
+        # Explicit 45 fires periodic YOLOX on frame 45
+        tracker_45, fake_det_45, fake_pose_45 = self._make_mocked_roi_tracker(redetect_interval=45)
         self.assertEqual(tracker_45.redetect_interval, 45)
         img = np.zeros((720, 1280, 3), dtype=np.uint8)
         fake_det_45.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
@@ -1061,7 +1063,7 @@ class TestStage2FBT(unittest.TestCase):
         self.assertEqual(fake_det_45.call_count, 2)  # frame 0 and frame 45
         self.assertEqual(tracker_45.forced_lower_redetects.get("cam_a", 0), 0)
 
-        # Explicit redetect_interval=0 disables periodic YOLOX on frame 45
+        # redetect_interval=0 disables periodic YOLOX on frame 45
         tracker_0, fake_det_0, fake_pose_0 = self._make_mocked_roi_tracker(redetect_interval=0)
         self.assertEqual(tracker_0.redetect_interval, 0)
         fake_det_0.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
@@ -1310,6 +1312,91 @@ class TestStage2FBT(unittest.TestCase):
                     ]
                 )
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_21_balanced_preset_follows_fast_kick_and_stays_quiet_at_rest(self) -> None:
+        """A ~2.5 m/s leg swing must not be delayed or cut short, while a still foot stays smoothed."""
+        base = _make_neutral_unity_skeleton_m()
+        valid = np.ones(26, dtype=bool)
+        rng = np.random.default_rng(7)
+        flt = SkeletonFilter(preset="balanced", max_jump_m=0.45)
+        swing_joints = (15, 20, 22, 24)  # left ankle, toes, heel
+        truth, raw, filt = [], [], []
+        for i in range(150):
+            t = i / 30.0
+            clean = base.copy()
+            if t >= 2.0:  # 2 s at rest, then a 1 Hz swing with 0.4 m amplitude
+                clean[list(swing_joints), 2] += 0.4 * math.sin(2.0 * math.pi * (t - 2.0))
+            noisy = clean + rng.normal(0.0, 0.006, size=(26, 3))
+            res = flt.update(noisy, valid, ts=t)
+            truth.append(clean[15].copy())
+            raw.append(noisy[15].copy())
+            filt.append(res.points_3d_m[15].copy())
+        truth_a, raw_a, filt_a = np.array(truth), np.array(raw), np.array(filt)
+
+        speed = np.linalg.norm(np.gradient(truth_a, 1.0 / 30.0, axis=0), axis=1)
+        err = np.linalg.norm(filt_a - truth_a, axis=1)
+        self.assertLess(float(np.median(err[speed > 1.5])), 0.070)
+        self.assertGreater(float(np.ptp(filt_a[60:, 2])), 0.92 * float(np.ptp(truth_a[60:, 2])))
+
+        rest = slice(15, 58)
+        self.assertLess(float(np.var(filt_a[rest], axis=0).sum()), 0.40 * float(np.var(raw_a[rest], axis=0).sum()))
+
+    def test_22_balanced_preset_follows_fast_rotation_and_stays_quiet_at_rest(self) -> None:
+        """A fast foot turn (~380 deg/s peak) must not trail behind, while a still foot stays smoothed."""
+        rng = np.random.default_rng(5)
+        flt = QuaternionOneEuroFilter(**SMOOTH_PRESETS["balanced"]["quat"])
+
+        def yaw_quat(deg: float) -> np.ndarray:
+            return rotmat_to_quat(euler_zxy_to_rotmat(0.0, deg, 0.0))
+
+        def angle_deg(q0: np.ndarray, q1: np.ndarray) -> float:
+            return math.degrees(2.0 * math.acos(min(1.0, abs(float(np.dot(q0, q1))))))
+
+        fast_err, rest_raw, rest_filt = [], [], []
+        for i in range(150):
+            t = i / 30.0
+            phase = 2.0 * math.pi * (t - 2.0)
+            clean = 60.0 * math.sin(phase) if t >= 2.0 else 0.0  # 2 s at rest, then a 1 Hz turn
+            noisy_q = yaw_quat(clean + float(rng.normal(0.0, 1.0)))
+            out_q = flt(noisy_q, t)
+            if t >= 2.0 and abs(math.cos(phase)) > 0.6:
+                fast_err.append(angle_deg(out_q, yaw_quat(clean)))
+            elif 0.5 <= t < 1.95:
+                rest_raw.append(angle_deg(noisy_q, yaw_quat(0.0)))
+                rest_filt.append(angle_deg(out_q, yaw_quat(0.0)))
+        self.assertLess(float(np.median(fast_err)), 8.0)
+        self.assertLess(float(np.mean(np.square(rest_filt))), 0.50 * float(np.mean(np.square(rest_raw))))
+
+    def test_23_motion_predictor_leads_fast_joints_and_ignores_rest(self) -> None:
+        base = _make_neutral_unity_skeleton_m()
+        valid = np.ones(26, dtype=bool)
+        valid[9] = False
+        pts = base.copy()
+        pts[9] = np.nan
+
+        off = MotionPredictor(0.0)
+        np.testing.assert_array_equal(off.update(pts, valid, 0.0), pts)
+
+        pred = MotionPredictor(50.0)
+        rng = np.random.default_rng(3)
+        for i in range(30):  # ankle 15 at a steady 2 m/s, ankle 16 only jitters by ~1 mm
+            cur = pts.copy()
+            cur[15, 2] += 2.0 * i / 30.0
+            cur[16] += rng.normal(0.0, 0.001, 3)
+            out = pred.update(cur, valid, i / 30.0)
+        self.assertAlmostEqual(float(out[15, 2] - cur[15, 2]), 0.10, delta=0.01)
+        np.testing.assert_allclose(out[16], cur[16], atol=1e-9)
+        self.assertTrue(bool(np.all(np.isnan(out[9]))))
+
+        # A joint that reappears after an occlusion must not be thrown forward by the jump.
+        hidden = valid.copy()
+        hidden[15] = False
+        pred.update(cur, hidden, 30 / 30.0)
+        moved = cur.copy()
+        moved[15, 2] += 0.5
+        np.testing.assert_allclose(pred.update(moved, valid, 31 / 30.0)[15], moved[15], atol=1e-9)
+        with self.assertRaises(ValueError):
+            MotionPredictor(-1.0)
 
 
 if __name__ == "__main__":

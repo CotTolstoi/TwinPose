@@ -13,6 +13,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .twincam import is_twincam_url, parse_twincam_url
+
 ROTATION_MODES: tuple[str, ...] = ("none", "cw90", "ccw90", "180")
 ROTATION_CYCLE: tuple[str, ...] = ("cw90", "ccw90", "180", "none")
 
@@ -130,7 +132,7 @@ def is_stream_url(source: int | str) -> bool:
 
 
 def parse_camera_source(value: int | str) -> int | str:
-    """Parse a CLI/config camera source as a non-negative device index or http(s)/rtsp(s) URL."""
+    """Parse a CLI/config camera source as a non-negative device index or http(s)/rtsp(s)/twincam URL."""
     if isinstance(value, int) and not isinstance(value, bool):
         if value < 0:
             raise ValueError(f"Camera index must be >= 0, got {value}.")
@@ -144,8 +146,11 @@ def parse_camera_source(value: int | str) -> int | str:
         lowered = s.lower()
         if lowered.startswith(("http://", "https://", "rtsp://", "rtsps://")):
             return s
+        if is_twincam_url(s):
+            parse_twincam_url(s)  # reports bad options before any camera is opened
+            return s
         raise ValueError(
-            f"Unsupported camera source {value!r}: expected non-negative integer index or http(s)/rtsp(s) URL."
+            f"Unsupported camera source {value!r}: expected non-negative integer index or http(s)/rtsp(s)/twincam URL."
         )
     raise ValueError(f"Unsupported camera source type: {type(value).__name__}")
 

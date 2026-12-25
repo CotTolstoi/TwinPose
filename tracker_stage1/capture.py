@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .calibration import CameraCalibration, is_stream_url, parse_camera_source
+from .twincam import TwinCamCapture, is_twincam_url
 
 
 @dataclass(slots=True)
@@ -93,6 +94,13 @@ class SyncBuffer:
         )
 
 
+def _frame_timestamp(cap: object) -> float:
+    """Capture time in the perf_counter clock: exact for TwinCam, arrival time for every other camera."""
+    if isinstance(cap, TwinCamCapture) and cap.last_frame_ts is not None:
+        return cap.last_frame_ts
+    return time.perf_counter()
+
+
 def _open_capture_device(
     source: int | str,
     width: int | None,
@@ -100,7 +108,7 @@ def _open_capture_device(
     target_fps: int,
     label: str,
     startup_timeout_s: float = 5.0,
-) -> tuple[cv2.VideoCapture, np.ndarray, float]:
+) -> tuple[cv2.VideoCapture | TwinCamCapture, np.ndarray, float]:
     """Open either a network stream via FFmpeg or a local UVC index via DirectShow."""
     parsed = parse_camera_source(source)
     has_expected_size = (
@@ -108,7 +116,7 @@ def _open_capture_device(
     )
 
     if is_stream_url(parsed):
-        cap = cv2.VideoCapture(str(parsed), cv2.CAP_FFMPEG)
+        cap = TwinCamCapture(str(parsed)) if is_twincam_url(parsed) else cv2.VideoCapture(str(parsed), cv2.CAP_FFMPEG)
         if not cap.isOpened():
             raise RuntimeError(
                 f"Failed to open stream '{label}' ({parsed}) via FFmpeg. "
@@ -230,7 +238,7 @@ class LatestFrameCapture:
         self._read_failures = 0
         self._latest = TimestampedFrame(
             frame_id=self._frame_seq,
-            ts=time.perf_counter(),
+            ts=_frame_timestamp(self._cap),
             image=first_frame,
         )
         if self._on_frame is not None:
@@ -247,7 +255,7 @@ class LatestFrameCapture:
     def _reader_loop(self) -> None:
         while not self._stop_event.is_set():
             ok, frame = self._cap.read()
-            ts = time.perf_counter()
+            ts = _frame_timestamp(self._cap)
             if not ok or frame is None:
                 self._read_failures += 1
                 time.sleep(0.002)
@@ -334,7 +342,7 @@ class CameraStream:
         self._frame_seq = 1
         self._read_failures = 0
 
-        initial_ts = time.perf_counter()
+        initial_ts = _frame_timestamp(self._cap)
         initial_item = TimestampedFrame(frame_id=self._frame_seq, ts=initial_ts, image=first_frame)
         self._frames.append(initial_item)
         if self._on_frame_buffer is not None:
@@ -351,7 +359,7 @@ class CameraStream:
     def _reader_loop(self) -> None:
         while not self._stop_event.is_set():
             ok, frame = self._cap.read()
-            ts = time.perf_counter()
+            ts = _frame_timestamp(self._cap)
             if not ok or frame is None:
                 self._read_failures += 1
                 time.sleep(0.002)

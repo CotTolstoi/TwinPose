@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,6 +14,8 @@ from tracker_stage1.pose_estimator import (
     configure_cuda_dlls,
     init_body_with_feet,
 )
+
+from .pose_batch import POSE_TTA_MODES, BatchedRTMPose
 
 
 LOWER_BODY_JOINT_INDICES: tuple[int, ...] = (13, 14, 15, 16)
@@ -98,15 +101,18 @@ class RoiPoseTracker:
         mode: str = "balanced",
         roi_pad: float = 0.30,
         roi_min_joints: int = 6,
-        redetect_interval: int = 45,
+        redetect_interval: int = 0,
         score_thresh: float = 0.30,
         allow_cpu: bool = False,
         lower_missing_frames: int = 3,
         height_shrink_ratio: float = 0.60,
         lower_redetect_cooldown: int = 15,
+        pose_tta: str = "full",
     ) -> None:
         if mode not in POSE_MODES:
             raise ValueError(f"Unsupported pose mode {mode!r}; expected one of {POSE_MODES}")
+        if pose_tta not in POSE_TTA_MODES:
+            raise ValueError(f"Unsupported pose TTA mode {pose_tta!r}; expected one of {POSE_TTA_MODES}")
         if roi_min_joints < 3:
             raise ValueError(f"roi_min_joints must be >= 3, got {roi_min_joints}")
         if lower_missing_frames < 1:
@@ -167,6 +173,10 @@ class RoiPoseTracker:
                 "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
                 "or explicitly pass --allow-cpu."
             )
+
+        # Averaging extra crops is nearly free on a GPU but multiplies the cost on a CPU.
+        self.pose_tta = pose_tta if pose_on_gpu else "off"
+        self._pose_batch = BatchedRTMPose.from_model(self._model.pose_model, tta=self.pose_tta, roi_pad=self.roi_pad)
 
         self._cam_bboxes: dict[str, np.ndarray | None] = {}
         self._cam_frames: dict[str, int] = {}
@@ -231,6 +241,23 @@ class RoiPoseTracker:
             return None
         return arr[best_idx]
 
+    def _estimate_poses(self, items: Sequence[tuple[np.ndarray, np.ndarray]]) -> list[tuple[np.ndarray, np.ndarray]]:
+        if self._pose_batch is not None:
+            return self._pose_batch(items)
+        out = []
+        for img, bbox in items:
+            kpts, scores = self._model.pose_model(img, bboxes=[bbox.tolist()])
+            out.append((kpts[0], scores[0]))
+        return out
+
+    def warmup(self, width: int, height: int, n_cameras: int = 2) -> None:
+        """Run the pose network once per batch size used later, so the first live frames are not delayed."""
+        img = np.zeros((height, width, 3), dtype=np.uint8)
+        bbox = np.array([0.0, 0.0, float(width), float(height)], dtype=np.float32)
+        for n in range(1, n_cameras + 1):
+            for _ in range(3):
+                self._estimate_poses([(img, bbox)] * n)
+
     def infer(
         self,
         img_bgr: np.ndarray,
@@ -238,8 +265,58 @@ class RoiPoseTracker:
         force_yolox: bool = False,
     ) -> RoiPose2DResult:
         """Run Halpe-26 pose inference using tracked ROI bbox when valid, else YOLOX."""
+        return self.infer_batch({camera_key: img_bgr}, force_yolox=force_yolox)[camera_key]
+
+    def infer_batch(
+        self,
+        images: Mapping[str, np.ndarray],
+        force_yolox: bool = False,
+    ) -> dict[str, RoiPose2DResult]:
+        """Run all cameras through one network call; infer_ms is each camera's share of the total."""
+        results: dict[str, RoiPose2DResult] = {}
+        pending: list[tuple[str, np.ndarray, np.ndarray, bool, float]] = []
+        for camera_key, img_bgr in images.items():
+            t0 = time.perf_counter()
+            bbox, used_yolox = self._select_roi(img_bgr, camera_key, force_yolox)
+            select_ms = (time.perf_counter() - t0) * 1000.0
+            if bbox is None:
+                results[camera_key] = RoiPose2DResult(
+                    keypoints=np.zeros((26, 2), dtype=np.float64),
+                    scores=np.zeros((26,), dtype=np.float32),
+                    bbox=None,
+                    infer_ms=select_ms,
+                    detected=False,
+                    used_yolox=True,
+                )
+            else:
+                pending.append((camera_key, img_bgr, bbox, used_yolox, select_ms))
+        if not pending:
+            return results
+
         t0 = time.perf_counter()
-        h, w = img_bgr.shape[:2]
+        poses = self._estimate_poses([(img, bbox) for _, img, bbox, _, _ in pending])
+        share_ms = (time.perf_counter() - t0) * 1000.0 / len(pending)
+        for (camera_key, img_bgr, bbox, used_yolox, select_ms), (kpts, scores) in zip(pending, poses):
+            kpts_single = np.asarray(kpts, dtype=np.float64).reshape(26, 2)
+            scores_single = np.asarray(scores, dtype=np.float32).reshape(26)
+            detected = self._update_roi(img_bgr.shape, camera_key, kpts_single, scores_single, bbox, used_yolox)
+            results[camera_key] = RoiPose2DResult(
+                keypoints=kpts_single,
+                scores=scores_single,
+                bbox=bbox,
+                infer_ms=select_ms + share_ms,
+                detected=detected,
+                used_yolox=used_yolox,
+            )
+        return results
+
+    def _select_roi(
+        self,
+        img_bgr: np.ndarray,
+        camera_key: str,
+        force_yolox: bool,
+    ) -> tuple[np.ndarray | None, bool]:
+        """Return (bbox, used_yolox) for this frame, calling YOLOX only when the tracked ROI is not usable."""
         frame_idx = self._cam_frames.get(camera_key, 0)
         self._cam_frames[camera_key] = frame_idx + 1
 
@@ -273,21 +350,24 @@ class RoiPoseTracker:
             bbox = self._select_primary_bbox(raw_bboxes)
             if bbox is None:
                 self._cam_bboxes[camera_key] = None
-                return RoiPose2DResult(
-                    keypoints=np.zeros((26, 2), dtype=np.float64),
-                    scores=np.zeros((26,), dtype=np.float32),
-                    bbox=None,
-                    infer_ms=(time.perf_counter() - t0) * 1000.0,
-                    detected=False,
-                    used_yolox=True,
-                )
         else:
             bbox = cached_bbox
             self.roi_hits[camera_key] = self.roi_hits.get(camera_key, 0) + 1
 
-        kpts, scores = self._model.pose_model(img_bgr, bboxes=[bbox.tolist()])
-        kpts_single = np.asarray(kpts[0], dtype=np.float64).reshape(26, 2)
-        scores_single = np.asarray(scores[0], dtype=np.float32).reshape(26)
+        return bbox, used_yolox
+
+    def _update_roi(
+        self,
+        img_shape: tuple[int, ...],
+        camera_key: str,
+        kpts_single: np.ndarray,
+        scores_single: np.ndarray,
+        bbox: np.ndarray,
+        used_yolox: bool,
+    ) -> bool:
+        """Derive the next frame's ROI from the new pose; returns False when the person is lost."""
+        h, w = img_shape[:2]
+        cooldown = self._cam_redetect_cooldown.get(camera_key, 0)
 
         next_bbox = compute_roi_bbox_from_keypoints(
             kpts_single,
@@ -340,13 +420,4 @@ class RoiPoseTracker:
             self._cam_force_next_yolox[camera_key] = False
 
         self._cam_bboxes[camera_key] = next_bbox
-
-        infer_ms = (time.perf_counter() - t0) * 1000.0
-        return RoiPose2DResult(
-            keypoints=kpts_single,
-            scores=scores_single,
-            bbox=bbox,
-            infer_ms=infer_ms,
-            detected=next_bbox is not None,
-            used_yolox=used_yolox,
-        )
+        return next_bbox is not None

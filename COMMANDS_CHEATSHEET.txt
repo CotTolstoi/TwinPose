@@ -232,12 +232,14 @@ python run_stage1_tracker.py --calibration calibration.toml --cam-a-delay-ms 79.
 --max-reproj-px PX            Макс. похибка DLT-репроекції в px (default: 12.0)
 --roi-pad ROI_PAD             Коефіцієнт відступу ROI навколо скелета (default: 0.30)
 --roi-min-joints N            Мін. валідних суглобів для утримання ROI-трекінгу (default: 6)
+--pose-tta {off,flip,full}   Усереднення додаткових кропів для точності; off = найшвидше (default: full)
 --redetect-interval N         Періодичний редетект YOLOX кожні N кадрів; 0 = лише при втраті (default: 0)
 --allow-cpu                   Дозволити CPUExecutionProvider, якщо GPU недоступний (default: off)
 
 [3] Фільтрація та кінематика:
 --smooth-preset {snappy,balanced,smooth}  Пресет згладжування (default: balanced)
 --max-jump-m M                Кінематичний поріг стрибка за один крок у метрах (default: 0.28)
+--predict-ms MS               Передбачення швидких рухів уперед для компенсації затримки; 0 = вимкнено, спробуйте 30-50 (default: 0)
 --max-hold-ms MS              Тривалість утримання при короткому перекритті в мс (default: 150.0)
 --bone-length-tol RATIO       Допуск довжини кістки; < 0 вимикає обмеження (default: 0.08)
 

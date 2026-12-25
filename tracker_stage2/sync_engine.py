@@ -6,6 +6,8 @@ import threading
 import time
 from collections import deque
 
+import numpy as np
+
 from tracker_stage1.capture import SyncBuffer, SyncedPair, TimestampedFrame
 
 
@@ -152,4 +154,33 @@ class FreshASyncBuffer:
                 self._cond.wait(timeout=rem)
 
 
-__all__ = ["FreshASyncBuffer", "SyncBuffer", "SyncedPair", "TimestampedFrame"]
+class KeypointTimeAligner:
+    """Moves one camera's 2D joints to the other camera's exposure time using their own 2D velocity.
+
+    Only meaningful when both timestamps are true capture times: with arrival times the "error" is mostly network jitter.
+    """
+
+    def __init__(self, min_score: float = 0.35, max_shift_s: float = 0.025, max_gap_s: float = 0.080) -> None:
+        self.min_score = float(min_score)
+        self.max_shift_s = float(max_shift_s)
+        self.max_gap_s = float(max_gap_s)
+        self._prev: tuple[float, np.ndarray, np.ndarray] | None = None
+        self._velocity: np.ndarray | None = None
+
+    def align(self, keypoints: np.ndarray, scores: np.ndarray, frame_ts: float, target_ts: float) -> np.ndarray:
+        kpts = np.asarray(keypoints, dtype=np.float64)
+        sc = np.asarray(scores, dtype=np.float64)
+        if self._prev is None or frame_ts > self._prev[0]:  # the same frame may be paired twice
+            self._velocity = None
+            if self._prev is not None and frame_ts - self._prev[0] <= self.max_gap_s:
+                prev_ts, prev_kpts, prev_sc = self._prev
+                usable = (sc >= self.min_score) & (prev_sc >= self.min_score)
+                self._velocity = np.where(usable[:, None], (kpts - prev_kpts) / (frame_ts - prev_ts), 0.0)
+            self._prev = (float(frame_ts), kpts.copy(), sc.copy())
+        if self._velocity is None:
+            return kpts
+        shift_s = min(self.max_shift_s, max(-self.max_shift_s, target_ts - frame_ts))
+        return kpts + self._velocity * shift_s
+
+
+__all__ = ["KeypointTimeAligner", "FreshASyncBuffer", "SyncBuffer", "SyncedPair", "TimestampedFrame"]

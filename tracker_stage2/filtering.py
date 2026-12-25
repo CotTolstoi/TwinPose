@@ -81,6 +81,8 @@ KINEMATIC_EVAL_ORDER: tuple[int, ...] = (
     20, 21, 22, 23, 24, 25,
 )
 
+# min_cutoff sets smoothing at rest; beta (Hz per m/s) must be large enough to open the filter on fast limbs.
+# "balanced" was tuned on recorded sessions and synthetic ground truth: beta near 0.1 lags kicks by ~70 ms.
 SMOOTH_PRESETS: dict[str, dict[str, dict[str, float]]] = {
     "snappy": {
         "core": {"min_cutoff": 2.2, "beta": 0.22, "d_cutoff": 1.2},
@@ -89,10 +91,10 @@ SMOOTH_PRESETS: dict[str, dict[str, dict[str, float]]] = {
         "quat": {"min_cutoff": 3.0, "beta": 0.20, "d_cutoff": 1.2},
     },
     "balanced": {
-        "core": {"min_cutoff": 1.4, "beta": 0.10, "d_cutoff": 1.0},
-        "leg": {"min_cutoff": 1.5, "beta": 0.12, "d_cutoff": 1.0},
-        "ext": {"min_cutoff": 1.8, "beta": 0.18, "d_cutoff": 1.2},
-        "quat": {"min_cutoff": 1.8, "beta": 0.08, "d_cutoff": 1.0},
+        "core": {"min_cutoff": 1.0, "beta": 5.0, "d_cutoff": 3.0},
+        "leg": {"min_cutoff": 1.0, "beta": 7.0, "d_cutoff": 3.0},
+        "ext": {"min_cutoff": 1.15, "beta": 8.4, "d_cutoff": 3.0},
+        "quat": {"min_cutoff": 1.5, "beta": 1.5, "d_cutoff": 3.0},
     },
     "smooth": {
         "core": {"min_cutoff": 0.80, "beta": 0.04, "d_cutoff": 0.9},
@@ -452,6 +454,54 @@ class FilteredSkeleton:
     ray_sphere_joints: int = 0
     torso_swaps_recovered: int = 0
     torso_width_rejects: int = 0
+
+
+class MotionPredictor:
+    """Extrapolates moving joints by lead_ms to offset camera latency; joints at rest are left untouched."""
+
+    def __init__(
+        self,
+        lead_ms: float = 0.0,
+        velocity_tau_s: float = 0.03,
+        min_speed_mps: float = 0.3,
+        full_speed_mps: float = 1.0,
+        max_speed_mps: float = 6.0,
+    ) -> None:
+        if lead_ms < 0.0:
+            raise ValueError(f"lead_ms must be >= 0, got {lead_ms}")
+        self.lead_s = float(lead_ms) * 0.001
+        self.velocity_tau_s = float(velocity_tau_s)
+        self.min_speed_mps = float(min_speed_mps)
+        self.full_speed_mps = float(full_speed_mps)
+        self.max_speed_mps = float(max_speed_mps)
+        self.reset()
+
+    def reset(self) -> None:
+        self._prev: np.ndarray | None = None
+        self._prev_ts = 0.0
+        self._vel: np.ndarray | None = None
+
+    def update(self, points_m: np.ndarray, valid: np.ndarray, ts: float) -> np.ndarray:
+        """Return points expected lead_ms after ts; joints without velocity history pass through."""
+        pts = np.asarray(points_m, dtype=np.float64)
+        if self.lead_s <= 0.0:
+            return pts
+        ok = np.asarray(valid, dtype=bool) & np.all(np.isfinite(pts), axis=1)
+        current = np.where(ok[:, None], pts, np.nan)
+        dt = float(ts) - self._prev_ts
+        if self._prev is None or self._vel is None or dt <= 0.0 or dt > 0.25:
+            self._vel = np.zeros_like(pts)
+        else:
+            step = (current - self._prev) / max(dt, 1e-3)
+            alpha = dt / (dt + self.velocity_tau_s)
+            self._vel = np.where(np.isfinite(step), (1.0 - alpha) * self._vel + alpha * step, 0.0)
+        self._prev = current
+        self._prev_ts = float(ts)
+
+        speed = np.linalg.norm(self._vel, axis=1)
+        gain = np.clip((speed - self.min_speed_mps) / (self.full_speed_mps - self.min_speed_mps), 0.0, 1.0)
+        gain *= np.minimum(1.0, self.max_speed_mps / np.maximum(speed, 1e-9))
+        return pts + self.lead_s * gain[:, None] * self._vel
 
 
 class SkeletonFilter:

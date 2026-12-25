@@ -23,6 +23,7 @@ from tracker_stage1.calibration import (
     validate_intrinsics_sanity,
 )
 from tracker_stage1.capture import CameraStream, LatestFrameCapture, SyncBuffer
+from tracker_stage1.twincam import is_twincam_url
 
 BOARD_SQUARES_X = 5
 BOARD_SQUARES_Y = 3
@@ -785,7 +786,8 @@ def run_stereo(args: argparse.Namespace) -> int:
     prior_sigs_a: list[tuple[np.ndarray, float]] = []
     prior_sigs_b: list[tuple[np.ndarray, float]] = []
 
-    delay_ms = float(args.cam_a_delay_ms)
+    # TwinCam frames carry true capture times in one clock, so there is no delay left to compensate.
+    delay_ms = 0.0 if is_twincam_url(src_a) and is_twincam_url(src_b) else float(args.cam_a_delay_ms)
     auto_capture = False
     prev_a: tuple[np.ndarray, np.ndarray] | None = None
     prev_b: tuple[np.ndarray, np.ndarray] | None = None

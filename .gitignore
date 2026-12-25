@@ -19,5 +19,6 @@ calibration_backup_*.toml
 *.avi
 *.mkv
 recordings/
+android/twincam/build/
 CLAUDE.local.md
 .claude/settings.local.json
