@@ -15,6 +15,7 @@ import re
 import shlex
 import sys
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "TwinPose"
-APP_VERSION = "0.1.0-alpha"
+APP_VERSION = "0.1.1"
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "twinpose_config.json"
 
@@ -107,7 +108,7 @@ class LauncherConfig:
     smooth_preset: str = "balanced"
     roi_pad: float = 0.45
     roi_min_joints: int = 6
-    redetect_interval: int = 0
+    redetect_interval: int = 45
     min_score: float = 0.35
     max_reproj_px: float = 12.0
     max_jump_m: float = 0.45
@@ -124,6 +125,9 @@ class LauncherConfig:
     safe_hotkeys: bool = True
     no_beep: bool = False
     web_remote: bool = False
+    allow_cpu: bool = False
+    record_video: bool = False
+    replay_video_dir: str = ""
 
     @classmethod
     def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "LauncherConfig":
@@ -254,61 +258,77 @@ def build_tracking_command(
     python_exe: str = sys.executable,
 ) -> list[str]:
     tracker_backend = "osc" if cfg.output_mode == "osc" else "steamvr"
+    replay_dir = cfg.replay_video_dir.strip()
     cmd = [
         python_exe,
         "run_stage2_fbt.py",
-        "--calibration",
-        "calibration.toml",
-        "--alignment",
-        "tpose_alignment.json",
-        "--cam-a-delay-ms",
-        f"{cfg.cam_a_delay_ms:.2f}",
-        "--max-sync-err-ms",
-        f"{cfg.max_sync_err_ms:.2f}",
-        "--cam-a-rotate",
-        cfg.cam_a_rotate,
-        "--cam-b-rotate",
-        cfg.cam_b_rotate,
-        "--min-score",
-        f"{cfg.min_score:.2f}",
-        "--max-reproj-px",
-        f"{cfg.max_reproj_px:.2f}",
-        "--mode",
-        cfg.pose_mode,
-        "--sync-mode",
-        "fresh_a",
-        "--roi-pad",
-        f"{cfg.roi_pad:.2f}",
-        "--roi-min-joints",
-        str(int(cfg.roi_min_joints)),
-        "--redetect-interval",
-        str(int(cfg.redetect_interval)),
-        "--profile",
-        cfg.profile,
-        "--smooth-preset",
-        cfg.smooth_preset,
-        "--head-align",
-        "pulse",
-        "--tracker-backend",
-        tracker_backend,
-        "--steamvr-pipe",
-        cfg.steamvr_pipe,
-        "--osc-port",
-        str(int(cfg.osc_port)),
-        "--sole-offset-mm",
-        f"{cfg.sole_offset_mm:.1f}",
-        "--max-jump-m",
-        f"{cfg.max_jump_m:.2f}",
-        "--max-hold-ms",
-        f"{cfg.max_hold_ms:.1f}",
-        "--bone-length-tol",
-        f"{cfg.bone_length_tol:.2f}",
     ]
+    if replay_dir:
+        cmd.extend(["--replay-video-dir", replay_dir])
+    else:
+        cmd.extend(
+            [
+                "--calibration",
+                "calibration.toml",
+                "--alignment",
+                "tpose_alignment.json",
+            ]
+        )
+    cmd.extend(
+        [
+            "--cam-a-delay-ms",
+            f"{cfg.cam_a_delay_ms:.2f}",
+            "--max-sync-err-ms",
+            f"{cfg.max_sync_err_ms:.2f}",
+            "--cam-a-rotate",
+            cfg.cam_a_rotate,
+            "--cam-b-rotate",
+            cfg.cam_b_rotate,
+            "--min-score",
+            f"{cfg.min_score:.2f}",
+            "--max-reproj-px",
+            f"{cfg.max_reproj_px:.2f}",
+            "--mode",
+            cfg.pose_mode,
+            "--sync-mode",
+            "fresh_a",
+            "--roi-pad",
+            f"{cfg.roi_pad:.2f}",
+            "--roi-min-joints",
+            str(int(cfg.roi_min_joints)),
+            "--redetect-interval",
+            str(int(cfg.redetect_interval)),
+            "--profile",
+            cfg.profile,
+            "--smooth-preset",
+            cfg.smooth_preset,
+            "--head-align",
+            "pulse",
+            "--tracker-backend",
+            tracker_backend,
+            "--steamvr-pipe",
+            cfg.steamvr_pipe,
+            "--osc-port",
+            str(int(cfg.osc_port)),
+            "--sole-offset-mm",
+            f"{cfg.sole_offset_mm:.1f}",
+            "--max-jump-m",
+            f"{cfg.max_jump_m:.2f}",
+            "--max-hold-ms",
+            f"{cfg.max_hold_ms:.1f}",
+            "--bone-length-tol",
+            f"{cfg.bone_length_tol:.2f}",
+        ]
+    )
 
-    if cfg.cam_a.strip():
-        cmd.extend(["--cam0", cfg.cam_a.strip()])
-    if cfg.cam_b.strip():
-        cmd.extend(["--cam1", cfg.cam_b.strip()])
+    if not replay_dir:
+        if cfg.cam_a.strip():
+            cmd.extend(["--cam0", cfg.cam_a.strip()])
+        if cfg.cam_b.strip():
+            cmd.extend(["--cam1", cfg.cam_b.strip()])
+        if cfg.record_video:
+            session_dir = datetime.now().strftime("recordings/session_%Y%m%d_%H%M%S")
+            cmd.extend(["--record-video-dir", session_dir])
 
     if cfg.output_mode == "blender_dry":
         cmd.extend(
@@ -339,6 +359,8 @@ def build_tracking_command(
         cmd.append("--no-beep")
     if cfg.web_remote:
         cmd.append("--web-remote")
+    if cfg.allow_cpu:
+        cmd.append("--allow-cpu")
 
     return cmd
 
@@ -767,15 +789,32 @@ class TwinPoseLauncher(QMainWindow):
         self._safe_hotkeys_chk = QCheckBox("Safe Hotkeys (F1-F6)")
         self._no_beep_chk = QCheckBox("Mute Gesture Beeps")
         self._web_remote_chk = QCheckBox("Web Remote")
+        self._allow_cpu_chk = QCheckBox("Allow CPU (slow fallback)")
         for chk in (
             self._osc_gestures_chk,
             self._safe_hotkeys_chk,
             self._no_beep_chk,
             self._web_remote_chk,
+            self._allow_cpu_chk,
         ):
             flags_row.addWidget(chk)
         flags_row.addStretch(1)
         out_layout.addLayout(flags_row)
+
+        video_row = QHBoxLayout()
+        self._record_video_chk = QCheckBox("Record Video Session")
+        self._replay_video_dir_edit = QLineEdit()
+        self._replay_video_dir_edit.setPlaceholderText(
+            "Optional recorded session folder (overrides live cameras)"
+        )
+        browse_replay_btn = QPushButton("Browse...")
+        browse_replay_btn.clicked.connect(self._browse_replay_session)
+        video_row.addWidget(self._record_video_chk)
+        video_row.addSpacing(12)
+        video_row.addWidget(QLabel("Replay Session Dir:"))
+        video_row.addWidget(self._replay_video_dir_edit, 1)
+        video_row.addWidget(browse_replay_btn)
+        out_layout.addLayout(video_row)
 
         # Blender + SteamVR helpers
         helpers_form = QFormLayout()
@@ -916,6 +955,9 @@ class TwinPoseLauncher(QMainWindow):
         self._safe_hotkeys_chk.setChecked(c.safe_hotkeys)
         self._no_beep_chk.setChecked(c.no_beep)
         self._web_remote_chk.setChecked(c.web_remote)
+        self._allow_cpu_chk.setChecked(c.allow_cpu)
+        self._record_video_chk.setChecked(c.record_video)
+        self._replay_video_dir_edit.setText(c.replay_video_dir)
         self._blender_exe_edit.setText(c.blender_exe)
 
     def _collect_config(self) -> LauncherConfig:
@@ -959,6 +1001,9 @@ class TwinPoseLauncher(QMainWindow):
         self._cfg.safe_hotkeys = self._safe_hotkeys_chk.isChecked()
         self._cfg.no_beep = self._no_beep_chk.isChecked()
         self._cfg.web_remote = self._web_remote_chk.isChecked()
+        self._cfg.allow_cpu = self._allow_cpu_chk.isChecked()
+        self._cfg.record_video = self._record_video_chk.isChecked()
+        self._cfg.replay_video_dir = self._replay_video_dir_edit.text().strip()
         self._cfg.blender_exe = self._blender_exe_edit.text().strip()
         return self._cfg
 
@@ -1053,6 +1098,47 @@ class TwinPoseLauncher(QMainWindow):
 
     def _run_tracking(self) -> None:
         cfg = self._collect_config()
+        status = check_preflight_status(REPO_ROOT)
+        replay_dir = cfg.replay_video_dir.strip()
+        if replay_dir:
+            replay_path = Path(replay_dir)
+            resolved_replay = replay_path if replay_path.is_absolute() else (REPO_ROOT / replay_path)
+            if not resolved_replay.is_dir():
+                msg = f"Replay session directory not found: {resolved_replay}"
+                self._append_log(f"[launcher] ERROR: {msg}")
+                QMessageBox.warning(self, APP_NAME, msg)
+                return
+            has_cal = (resolved_replay / "calibration.toml").is_file() or status["calibration"]
+            if not has_cal:
+                msg = (
+                    "calibration.toml not found in the replay session folder or repo root. "
+                    "Tracking was not started."
+                )
+                self._append_log(f"[launcher] ERROR: {msg}")
+                QMessageBox.warning(self, APP_NAME, msg)
+                return
+            has_align = (resolved_replay / "tpose_alignment.json").is_file() or status["alignment"]
+            if not has_align:
+                self._append_log(
+                    "[launcher] WARNING: tpose_alignment.json not found in replay session or repo root. "
+                    "Tracking will start, but please perform T-pose alignment if needed."
+                )
+            self._start_managed_command(f"Replay ({cfg.output_mode})", build_tracking_command(cfg))
+            return
+        if not status["calibration"]:
+            msg = (
+                "calibration.toml not found. Tracking was not started.\n"
+                "Please run calibration first: Mono A -> Mono B -> Delay/Sync -> Stereo Calibrate."
+            )
+            self._append_log(f"[launcher] ERROR: {msg}")
+            QMessageBox.warning(self, APP_NAME, msg)
+            return
+        if not status["alignment"]:
+            self._append_log(
+                "[launcher] WARNING: tpose_alignment.json not found. "
+                "Tracking will start, but please stand in a neutral T-pose and perform alignment "
+                "(press F1 with Safe Hotkeys or T in the preview window)."
+            )
         self._start_managed_command(f"Tracking ({cfg.output_mode})", build_tracking_command(cfg))
 
     def _run_steamvr_mode(self) -> None:
@@ -1070,6 +1156,18 @@ class TwinPoseLauncher(QMainWindow):
             return
         self._delay_spin.setValue(delay)
         self._append_log(f"[launcher] Loaded measured Cam A delay: {delay:.2f} ms")
+
+    def _browse_replay_session(self) -> None:
+        start_dir = self._replay_video_dir_edit.text().strip() or str(REPO_ROOT / "recordings")
+        if not Path(start_dir).is_dir():
+            start_dir = str(REPO_ROOT)
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "Select Recorded Video Session Folder",
+            start_dir,
+        )
+        if path:
+            self._replay_video_dir_edit.setText(path)
 
     def _browse_blender(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

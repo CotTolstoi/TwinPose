@@ -1,0 +1,44 @@
+# VRchattracker — Architecture & Data Contracts
+
+Документ звірено з кодом `tracker_stage2/` (`math_unity.py`, `rig.py`, `sync_engine.py`, `video_session.py`, `steamvr_sender.py`, `osc_sender.py`, `blender_sender.py`). Оновлюється при зміні пайплайна, систем координат або протоколів.
+
+## 1. Потік даних (Stage 2 Pipeline)
+1. **Захоплення (`tracker_stage1/capture.py`) або офлайн відео-реплей (`tracker_stage2/video_session.py`):** два асинхронні потоки IP Webcam (`cam_a`, `cam_b`, `1280×720`) із локальними timestamp-ами; альтернативно (`--replay-video-dir`) `DualVideoReader` детерміновано віддає `SyncedPair` зі збереженими `ts_a`, `ts_b`, `sync_err_ms` (за замовчуванням max-speed, `--replay-realtime` — оригінальний темп `dt`) і автопідхоплює `calibration.toml` / `tpose_alignment.json` із папки сесії, якщо прапори не задано явно. У режимі `--replay-video-dir` для фільтрації, hold, жестів і телеметрії використовується `frame_ts = pair.frame_a.ts`.
+2. **Синхронізація (`tracker_stage2/sync_engine.py` — `FreshASyncBuffer`):** кожен свіжий кадр `cam_a` видається не більше одного разу (`_last_emitted_a_id`) і спарюється з найближчим `cam_b` біля `target_b_ts = cam_a.ts + delay_s` у межах `max_sync_err_ms` (зараз `delay_ms=8.0`, `max_sync_err_ms=40.0`). При `--record-video-dir` синхронізовані пари неблокуюче передаються в `DualVideoRecorder` (ігнорується в `Git` через `recordings/`).
+3. **2D-детекція (`tracker_stage2/roi_pose_tracker.py`):** `RoiPoseTracker` запускає `RTMPose (Halpe-26)` по ROI-кропу з попереднього кадру. При падінні ROI, періодично (`redetect_interval=45`, `0` вимикає) або через захист нижньої частини тіла (втрата всіх суглобів `13..16` протягом `lower_missing_frames=3` кадрів чи стискання висоти `< 0.60 * ref_height` із cooldown `15` кадрів) викликається `YOLOX`. Під час 1–2 кадрового мерехтіння нижній край `next_bbox[3]` не підтягується вище попереднього `bbox[3]`.
+4. **3D-триангуляція (`tracker_stage1/calibration.py`):** DLT-триангуляція 26 точок із фільтрацією за `min_score` та `max_reproj_px` (`calibration.toml`, `opencv_fix_intrinsic`).
+5. **Вирівнювання у простір Unity (`tracker_stage2/alignment.py`):** переведення з OpenCV (мм) у Unity (м) через `M_cv_to_unity`, `origin_cv_mm`, `scale_factor`, `sole_offset_mm` (`tpose_alignment.json`).
+6. **Фільтрація (`tracker_stage2/filtering.py`):** One Euro (позиції + кватерніони), інваріанти довжин кісток (`bone_length_tol=0.08`), `ankle swap guard`, parent-relative occlusion hold (`<= 150 ms`), `ray-sphere` fallback (clamp `6.0 m/s`).
+7. **Синтез 6-DoF трекерів (`tracker_stage2/rig.py` — `VRChatRigSynthesizer`):** обчислення позицій і орієнтацій трекерів для профілю `3pt` / `6pt` / `8pt` + `head`, `floor_clamp_m=0.02`, guard проти `NaN`/`Inf`.
+8. **Вивід:**
+   - Пози трекерів → `tracker_stage2/steamvr_sender.py` (SteamVR Named Pipe).
+   - Макро-жести й `/chatbox/input` → `tracker_stage2/gestures.py` + `tracker_stage2/osc_sender.py` (UDP OSC).
+   - 3D-прев'ю → `tracker_stage2/blender_sender.py` (UDP JSON у Blender).
+
+## 2. Системи координат і перетворення
+| Простір | Орієнтація | Осі | Одиниці | Формат обертання |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenCV** (`calibration.toml`) | Правостор. | `+X` право, `+Y` вниз, `+Z` вперед (від `cam_a`) | мм | Матриця 3×3 / Rodrigues |
+| **Unity** (`math_unity.py`, `rig.py`) | Лівостор. | `+X` право, `+Y` вгору, `+Z` вперед | м | ZXY Euler (`Ry @ Rx @ Rz`), кватерніон `[x, y, z, w]` |
+| **OpenVR / SteamVR** (`steamvr_sender.py`) | Правостор. | `+X` право, `+Y` вгору, `-Z` вперед | м | Конвертація з Unity через `diag(1, 1, -1)` |
+| **Blender** (`blender_sender.py`) | Правостор. | `+X` право, `+Y` вперед, `+Z` вгору | м | `[x, z, y]`, `C @ R_u @ C`, кватерніон `[w, x, y, z]` |
+
+## 3. Індекси суглобів Halpe-26 (критичні для ROI та Rig)
+- **Голова / верх:** `0` nose, `3/4` L/R ear, `5/6` L/R shoulder, `7/8` L/R elbow, `9/10` L/R wrist, `17` head, `18` neck.
+- **Таз і ноги (критично для `3pt` і фіксу ROI):** `11/12` L/R hip, `19` hip center, `13/14` L/R knee, `15/16` L/R ankle, `20/21` L/R big toe, `22/23` L/R small toe, `24/25` L/R heel.
+
+## 4. Профілі трекерів і контракти виводу
+
+### Мапінг трекерів (`rig.py` ↔ `steamvr_sender.py` ↔ `blender_sender.py`)
+- `3pt`: `"1"` Waist (`VRCT_Waist`, role `1`), `"2"` Left Foot (`VRCT_LeftFoot`, role `2`), `"3"` Right Foot (`VRCT_RightFoot`, role `3`).
+- `6pt`: `3pt` + `"4"` Chest (role `4`), `"5"` Left Knee (role `5`), `"6"` Right Knee (role `6`).
+- `8pt`: `6pt` + `"7"` Left Elbow (role `7`), `"8"` Right Elbow (role `8`).
+- Додатково: `"head"` (вирівнювання голови).
+
+### Зовнішні протоколи
+- **SteamVR (`steamvr_sender.py`):** Windows Named Pipe `\\.\pipe\SlimeVRDriver`, pure-Python Protobuf3 wire encoder (`SLIMEVR_PROTOCOL_VERSION=2`, `VRBRIDGE_MAX_MESSAGE_SIZE=1024`, поля `1` Position, `2` UserAction, `3` TrackerAdded, `4` TrackerStatus, `5` Battery, `6` Version).
+- **VRChat OSC (`osc_sender.py`):** UDP `127.0.0.1:9000`, OSC 1.0 `#bundle` без зовнішніх залежностей; `/chatbox/input` (`encode_osc_chatbox`) і неблокуючий `OscInputPulser` (`1 -> 80 ms -> 0`) для `/input/*`.
+- **Blender 3D Viewer (`blender_sender.py`):** неблокуючий fire-and-forget UDP `127.0.0.1:9870`, компактний UTF-8 JSON (`<= 4096 B`, поля `v=1`, `ts`, `frame_id`, `valid_mask`, `joints`, `trackers`).
+- **Сесії двокамерного відео (`video_session.py`):** папка сесії містить `cam_a.mp4`/`cam_b.mp4` (`mp4v`) або fallback `cam_a.avi`/`cam_b.avi` (`MJPG`), `timestamps.csv` (`pair_idx,frame_id_a,frame_id_b,ts_a,ts_b,sync_err_ms`), `meta.json` (`format_version`, `codec`, `cam_a_file`, `cam_b_file`, `width_a`, `height_a`, `width_b`, `height_b`, `fps`, `frames_written`, `frames_dropped`, `created_at`, додаткові метадані), а також автономні копії `calibration.toml` і `tpose_alignment.json` (якщо існували на старті запису). Запис виконується у daemon-потоці через bounded `queue.Queue(maxsize=120)` без блокування трекінгу.
+- **Лаунчер (`twinpose_launcher.py`):** у секції `3. Output & Tracking` чекбокс `Record Video Session` (`LauncherConfig.record_video`) передає `--record-video-dir recordings/session_YYYYMMDD_HHMMSS` (коли не задано реплей), а поле `Replay Session Dir` (`LauncherConfig.replay_video_dir`) + `Browse...` передає `--replay-video-dir <dir>` (без `--calibration`/`--alignment`/`--cam0`/`--cam1`/`--record-video-dir`) і дозволяє preflight-старт за наявності `calibration.toml` у папці сесії.
+- **Телеметрія (`telemetry_stage2.py`):** `stage2_summary.json` додатково фіксує опційні секції `video_recording` та `video_replay`, коли відповідний режим активний.

@@ -18,3 +18,6 @@ calibration_backup_*.toml
 *.mp4
 *.avi
 *.mkv
+recordings/
+CLAUDE.local.md
+.claude/settings.local.json

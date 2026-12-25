@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import math
 import socket
+import ssl
+import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -800,6 +804,512 @@ class TestStage2FBT(unittest.TestCase):
         finally:
             sender.close()
             recv_sock.close()
+
+    def test_13_roi_tracker_ssl_error_and_cpu_fallback_hints(self) -> None:
+        from tracker_stage2 import roi_pose_tracker as rpt
+
+        fake_ort = mock.MagicMock()
+        fake_ort.get_available_providers.return_value = [
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+
+        # 1) SSL / URLError wrapping on BodyWithFeet download
+        for exc in (
+            ssl.SSLError("CERTIFICATE_VERIFY_FAILED"),
+            urllib.error.URLError("connection reset"),
+        ):
+            fake_rtmlib_err = mock.MagicMock()
+            fake_rtmlib_err.BodyWithFeet.side_effect = exc
+            with (
+                mock.patch.object(rpt, "configure_cuda_dlls"),
+                mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "rtmlib": fake_rtmlib_err}),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    RoiPoseTracker(mode="balanced", allow_cpu=False)
+            self.assertIn("huggingface.co", str(ctx.exception))
+            self.assertIn("HTTPS", str(ctx.exception))
+
+        # 2) Silent CPU fallback hint includes install.ps1 / CUDA 13 guidance
+        fake_session = mock.MagicMock()
+        fake_session.get_providers.return_value = ["CPUExecutionProvider"]
+        fake_body = mock.MagicMock()
+        fake_body.det_model.session = fake_session
+        fake_body.pose_model.session = fake_session
+        fake_rtmlib_cpu = mock.MagicMock()
+        fake_rtmlib_cpu.BodyWithFeet.return_value = fake_body
+        with (
+            mock.patch.object(rpt, "configure_cuda_dlls"),
+            mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "rtmlib": fake_rtmlib_cpu}),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                RoiPoseTracker(mode="balanced", allow_cpu=False)
+        msg = str(ctx.exception)
+        self.assertIn("silently fell back to CPUExecutionProvider", msg)
+        self.assertIn("onnxruntime-gpu[cuda,cudnn]", msg)
+        self.assertIn("install.ps1", msg)
+        self.assertIn("CUDA 13", msg)
+
+    def _make_mocked_roi_tracker(
+        self,
+        *,
+        redetect_interval: int = 45,
+        lower_missing_frames: int = 3,
+        height_shrink_ratio: float = 0.60,
+        lower_redetect_cooldown: int = 15,
+    ) -> tuple[RoiPoseTracker, mock.MagicMock, mock.MagicMock]:
+        from tracker_stage2 import roi_pose_tracker as rpt
+
+        fake_ort = mock.MagicMock()
+        fake_ort.get_available_providers.return_value = [
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+        fake_session = mock.MagicMock()
+        fake_session.get_providers.return_value = ["CUDAExecutionProvider"]
+        fake_det = mock.MagicMock()
+        fake_det.session = fake_session
+        fake_pose = mock.MagicMock()
+        fake_pose.session = fake_session
+        fake_body = mock.MagicMock()
+        fake_body.det_model = fake_det
+        fake_body.pose_model = fake_pose
+        fake_rtmlib = mock.MagicMock()
+        fake_rtmlib.BodyWithFeet.return_value = fake_body
+
+        with (
+            mock.patch.object(rpt, "configure_cuda_dlls"),
+            mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "rtmlib": fake_rtmlib}),
+        ):
+            tracker = RoiPoseTracker(
+                mode="balanced",
+                redetect_interval=redetect_interval,
+                lower_missing_frames=lower_missing_frames,
+                height_shrink_ratio=height_shrink_ratio,
+                lower_redetect_cooldown=lower_redetect_cooldown,
+                allow_cpu=False,
+            )
+        return tracker, fake_det, fake_pose
+
+    @staticmethod
+    def _make_halpe26_2d(
+        *,
+        include_lower: bool = True,
+        y_top: float = 100.0,
+        y_hip: float = 320.0,
+        y_knee: float = 470.0,
+        y_ankle: float = 610.0,
+        score_upper: float = 0.9,
+        score_lower: float = 0.9,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        kpts = np.zeros((1, 26, 2), dtype=np.float32)
+        scores = np.zeros((1, 26), dtype=np.float32)
+        upper_pts = {
+            0: (640.0, y_top + 20.0),
+            5: (590.0, y_top + 80.0),
+            6: (690.0, y_top + 80.0),
+            7: (560.0, y_top + 130.0),
+            8: (720.0, y_top + 130.0),
+            9: (560.0, y_top),
+            10: (720.0, y_top),
+            11: (610.0, y_hip),
+            12: (670.0, y_hip),
+        }
+        for idx, (x, y) in upper_pts.items():
+            kpts[0, idx] = (x, y)
+            scores[0, idx] = score_upper
+
+        lower_pts = {
+            13: (610.0, y_knee),
+            14: (670.0, y_knee),
+            15: (610.0, y_ankle),
+            16: (670.0, y_ankle),
+        }
+        for idx, (x, y) in lower_pts.items():
+            kpts[0, idx] = (x, y)
+            scores[0, idx] = score_lower if include_lower else 0.05
+        return kpts, scores
+
+    def test_14_roi_lower_body_loss_raises_arms_recovery(self) -> None:
+        from tracker_stage2.roi_pose_tracker import LOWER_BODY_JOINT_INDICES
+
+        self.assertEqual(LOWER_BODY_JOINT_INDICES, (13, 14, 15, 16))
+        tracker, fake_det, fake_pose = self._make_mocked_roi_tracker(
+            redetect_interval=0,
+            lower_missing_frames=3,
+            height_shrink_ratio=0.60,
+            lower_redetect_cooldown=15,
+        )
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        full_box = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
+        fake_det.return_value = full_box
+
+        # Frame 0: initial YOLOX detects full body
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=True)
+        res0 = tracker.infer(img, camera_key="cam_b")
+        self.assertTrue(res0.used_yolox)
+        seeded_bottom = float(tracker._cam_bboxes["cam_b"][3])
+        self.assertGreater(seeded_bottom, 600.0)
+
+        # Frames 1 & 2: raised arms, >=6 upper joints, lower joints 13..16 lost
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=False, y_top=80.0, y_hip=260.0)
+        res1 = tracker.infer(img, camera_key="cam_b")
+        self.assertFalse(res1.used_yolox)
+        self.assertGreaterEqual(float(tracker._cam_bboxes["cam_b"][3]), seeded_bottom - 1e-3)
+
+        res2 = tracker.infer(img, camera_key="cam_b")
+        self.assertFalse(res2.used_yolox)
+        self.assertGreaterEqual(float(tracker._cam_bboxes["cam_b"][3]), seeded_bottom - 1e-3)
+        self.assertEqual(tracker.forced_lower_redetects.get("cam_b", 0), 0)
+
+        # Frame 3: 3rd consecutive frame without 13..16 arms forced YOLOX on next frame
+        res3 = tracker.infer(img, camera_key="cam_b")
+        self.assertFalse(res3.used_yolox)
+        self.assertTrue(tracker._cam_force_next_yolox["cam_b"])
+
+        # Frame 4: forced YOLOX fires and recovers legs
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=True)
+        res4 = tracker.infer(img, camera_key="cam_b")
+        self.assertTrue(res4.used_yolox)
+        self.assertEqual(fake_det.call_count, 2)
+        self.assertEqual(tracker.forced_lower_redetects["cam_b"], 1)
+        self.assertEqual(tracker._cam_missing_lower_frames["cam_b"], 0)
+        self.assertEqual(tracker._cam_redetect_cooldown["cam_b"], 15)
+        self.assertGreater(float(tracker._cam_bboxes["cam_b"][3]), 600.0)
+        self.assertEqual(tracker.get_stats()["cam_b"]["forced_lower_redetects"], 1)
+
+        # reset_camera clears per-camera lower-body guard state
+        tracker.reset_camera("cam_b")
+        self.assertEqual(tracker._cam_missing_lower_frames["cam_b"], 0)
+        self.assertNotIn("cam_b", tracker._cam_ref_height)
+        self.assertEqual(tracker._cam_redetect_cooldown["cam_b"], 0)
+        self.assertFalse(tracker._cam_force_next_yolox["cam_b"])
+
+    def test_15_roi_height_shrink_triggers_forced_yolox(self) -> None:
+        tracker, fake_det, fake_pose = self._make_mocked_roi_tracker(
+            redetect_interval=0,
+            lower_missing_frames=3,
+            height_shrink_ratio=0.60,
+            lower_redetect_cooldown=15,
+        )
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        fake_det.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
+
+        # Frame 0: full body establishes reference height (~600+ px)
+        fake_pose.return_value = self._make_halpe26_2d(
+            include_lower=True, y_top=80.0, y_hip=320.0, y_knee=470.0, y_ankle=620.0
+        )
+        res0 = tracker.infer(img, camera_key="cam_a")
+        self.assertTrue(res0.used_yolox)
+        ref_h = tracker._cam_ref_height["cam_a"]
+        self.assertGreater(ref_h, 500.0)
+
+        # Frame 1: bbox height suddenly shrinks to < 60% of ref_h even with lower joints visible
+        fake_pose.return_value = self._make_halpe26_2d(
+            include_lower=True, y_top=120.0, y_hip=200.0, y_knee=220.0, y_ankle=240.0
+        )
+        res1 = tracker.infer(img, camera_key="cam_a")
+        self.assertFalse(res1.used_yolox)
+        self.assertTrue(tracker._cam_force_next_yolox["cam_a"])
+
+        # Frame 2: forced YOLOX fires immediately
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=True)
+        res2 = tracker.infer(img, camera_key="cam_a")
+        self.assertTrue(res2.used_yolox)
+        self.assertEqual(tracker.forced_lower_redetects["cam_a"], 1)
+        self.assertEqual(fake_det.call_count, 2)
+
+    def test_16_roi_sustained_occlusion_cooldown_preserves_hit_rate(self) -> None:
+        tracker, fake_det, fake_pose = self._make_mocked_roi_tracker(
+            redetect_interval=0,
+            lower_missing_frames=3,
+            height_shrink_ratio=0.60,
+            lower_redetect_cooldown=15,
+        )
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        fake_det.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
+
+        # Frame 0: initial full-body detection
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=True)
+        tracker.infer(img, camera_key="cam_b")
+
+        # 40 consecutive frames with real leg occlusion (no joints 13..16)
+        fake_pose.return_value = self._make_halpe26_2d(include_lower=False, y_top=100.0, y_hip=320.0)
+        for _ in range(40):
+            tracker.infer(img, camera_key="cam_b")
+
+        stats = tracker.get_stats()["cam_b"]
+        self.assertLessEqual(stats["forced_lower_redetects"], 3)
+        self.assertGreaterEqual(stats["forced_lower_redetects"], 2)
+        self.assertGreater(stats["roi_hit_rate"], 0.90)
+
+    def test_17_redetect_interval_default_45_and_explicit_zero(self) -> None:
+        import run_stage2_fbt
+
+        # CLI default is 45 and explicit 0 is preserved
+        self.assertEqual(run_stage2_fbt.parse_args([]).redetect_interval, 45)
+        self.assertEqual(run_stage2_fbt.parse_args(["--redetect-interval", "0"]).redetect_interval, 0)
+
+        # RoiPoseTracker default is 45 and fires periodic YOLOX on frame 45
+        tracker_45, fake_det_45, fake_pose_45 = self._make_mocked_roi_tracker()
+        self.assertEqual(tracker_45.redetect_interval, 45)
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        fake_det_45.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
+        fake_pose_45.return_value = self._make_halpe26_2d(include_lower=True)
+        for _ in range(46):
+            tracker_45.infer(img, camera_key="cam_a")
+        self.assertEqual(fake_det_45.call_count, 2)  # frame 0 and frame 45
+        self.assertEqual(tracker_45.forced_lower_redetects.get("cam_a", 0), 0)
+
+        # Explicit redetect_interval=0 disables periodic YOLOX on frame 45
+        tracker_0, fake_det_0, fake_pose_0 = self._make_mocked_roi_tracker(redetect_interval=0)
+        self.assertEqual(tracker_0.redetect_interval, 0)
+        fake_det_0.return_value = np.array([[500.0, 60.0, 780.0, 660.0]], dtype=np.float32)
+        fake_pose_0.return_value = self._make_halpe26_2d(include_lower=True)
+        for _ in range(46):
+            tracker_0.infer(img, camera_key="cam_a")
+        self.assertEqual(fake_det_0.call_count, 1)  # only frame 0
+
+    def test_18_dual_video_roundtrip_and_mjpg_fallback(self) -> None:
+        import csv
+
+        from tracker_stage1.capture import SyncedPair
+        from tracker_stage2 import video_session as vs
+        from tracker_stage2.video_session import DualVideoReader, DualVideoRecorder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cal_src = tmp / "calibration.toml"
+            align_src = tmp / "tpose_alignment.json"
+            cal_src.write_text("[metadata]\nversion = 1\n", encoding="utf-8")
+            align_src.write_text('{"sole_offset_mm": 20.0}\n', encoding="utf-8")
+
+            session_dir = tmp / "session_roundtrip"
+            input_pairs: list[SyncedPair] = []
+            for idx in range(8):
+                img_a = np.full((120, 160, 3), (idx * 30 % 255, 60, 200), dtype=np.uint8)
+                img_b = np.full((108, 192, 3), (40, idx * 28 % 255, 180), dtype=np.uint8)
+                ts_a = 1000.0 + idx * (1.0 / 30.0)
+                ts_b = ts_a + 0.008 + idx * 0.0005
+                input_pairs.append(
+                    SyncedPair(
+                        frame_a=TimestampedFrame(frame_id=10 + idx, ts=ts_a, image=img_a),
+                        frame_b=TimestampedFrame(frame_id=20 + idx, ts=ts_b, image=img_b),
+                        sync_err_ms=-1.5 + idx * 0.25,
+                        sync_lookup_ms=0.1,
+                    )
+                )
+
+            with DualVideoRecorder(
+                session_dir,
+                fps=30.0,
+                max_queue=32,
+                calibration_path=cal_src,
+                alignment_path=align_src,
+                meta={"tag": "roundtrip_test"},
+            ) as rec:
+                for p in input_pairs:
+                    self.assertTrue(rec.record(p))
+            rec_summary = rec.summary()
+
+            self.assertEqual(rec_summary["frames_written"], len(input_pairs))
+            self.assertEqual(rec_summary["frames_dropped"], 0)
+            self.assertIn(rec_summary["codec"], ("mp4v", "MJPG"))
+            self.assertTrue((session_dir / "calibration.toml").is_file())
+            self.assertTrue((session_dir / "tpose_alignment.json").is_file())
+            self.assertEqual(
+                (session_dir / "calibration.toml").read_text(encoding="utf-8"),
+                cal_src.read_text(encoding="utf-8"),
+            )
+            self.assertEqual(
+                (session_dir / "tpose_alignment.json").read_text(encoding="utf-8"),
+                align_src.read_text(encoding="utf-8"),
+            )
+
+            meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+            for key in (
+                "format_version",
+                "codec",
+                "cam_a_file",
+                "cam_b_file",
+                "width_a",
+                "height_a",
+                "width_b",
+                "height_b",
+                "fps",
+                "frames_written",
+                "frames_dropped",
+                "created_at",
+                "tag",
+            ):
+                self.assertIn(key, meta)
+            self.assertEqual(meta["width_a"], 160)
+            self.assertEqual(meta["height_a"], 120)
+            self.assertEqual(meta["width_b"], 192)
+            self.assertEqual(meta["height_b"], 108)
+            self.assertEqual(meta["tag"], "roundtrip_test")
+            self.assertTrue((session_dir / meta["cam_a_file"]).is_file())
+            self.assertTrue((session_dir / meta["cam_b_file"]).is_file())
+
+            with (session_dir / "timestamps.csv").open("r", newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(
+                rows[0],
+                ["pair_idx", "frame_id_a", "frame_id_b", "ts_a", "ts_b", "sync_err_ms"],
+            )
+            self.assertEqual(len(rows) - 1, len(input_pairs))
+
+            with DualVideoReader(session_dir) as reader:
+                self.assertEqual(len(reader), len(input_pairs))
+                self.assertEqual(reader.calibration_path, session_dir / "calibration.toml")
+                self.assertEqual(reader.alignment_path, session_dir / "tpose_alignment.json")
+                restored = list(reader.iter_pairs(realtime=False))
+
+            self.assertEqual(len(restored), len(input_pairs))
+            for orig, got in zip(input_pairs, restored):
+                self.assertEqual(got.frame_a.frame_id, orig.frame_a.frame_id)
+                self.assertEqual(got.frame_b.frame_id, orig.frame_b.frame_id)
+                self.assertAlmostEqual(got.frame_a.ts, orig.frame_a.ts, places=9)
+                self.assertAlmostEqual(got.frame_b.ts, orig.frame_b.ts, places=9)
+                self.assertAlmostEqual(got.sync_err_ms, orig.sync_err_ms, places=6)
+                self.assertEqual(got.frame_a.image.shape, (120, 160, 3))
+                self.assertEqual(got.frame_b.image.shape, (108, 192, 3))
+                self.assertLess(float(np.abs(got.frame_a.image.mean(axis=(0, 1)) - orig.frame_a.image.mean(axis=(0, 1))).max()), 15.0)
+                self.assertLess(float(np.abs(got.frame_b.image.mean(axis=(0, 1)) - orig.frame_b.image.mean(axis=(0, 1))).max()), 15.0)
+
+            # Verify automatic fallback from mp4v to MJPG when mp4v fails to open
+            real_writer = cv2.VideoWriter
+
+            class _ClosedWriter:
+                def isOpened(self) -> bool:
+                    return False
+
+                def release(self) -> None:
+                    pass
+
+            def _fail_mp4v(filename: str, *args: object, **kwargs: object) -> object:
+                if str(filename).endswith(".mp4"):
+                    return _ClosedWriter()
+                return real_writer(filename, *args, **kwargs)
+
+            fb_dir = tmp / "session_mjpg_fallback"
+            with mock.patch.object(vs.cv2, "VideoWriter", side_effect=_fail_mp4v):
+                with DualVideoRecorder(fb_dir, fps=30.0) as fb_rec:
+                    fb_rec.record(input_pairs[0])
+            fb_meta = json.loads((fb_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(fb_meta["codec"], "MJPG")
+            self.assertEqual(fb_meta["cam_a_file"], "cam_a.avi")
+            self.assertEqual(fb_meta["cam_b_file"], "cam_b.avi")
+            self.assertTrue((fb_dir / "cam_a.avi").is_file())
+            self.assertTrue((fb_dir / "cam_b.avi").is_file())
+
+    def test_19_dual_video_recorder_queue_overflow_non_blocking(self) -> None:
+        import threading
+
+        from tracker_stage1.capture import SyncedPair
+        from tracker_stage2 import video_session as vs
+        from tracker_stage2.video_session import DualVideoRecorder
+
+        started = threading.Event()
+        release = threading.Event()
+        real_open = vs._open_pair_writers
+
+        def _blocking_open(
+            output_dir: Path,
+            fps: float,
+            size_a: tuple[int, int],
+            size_b: tuple[int, int],
+        ) -> tuple[cv2.VideoWriter, cv2.VideoWriter, str, str, str]:
+            started.set()
+            release.wait(timeout=5.0)
+            return real_open(output_dir, fps, size_a, size_b)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session_dir = Path(tmpdir) / "overflow_session"
+            img_a = np.zeros((32, 32, 3), dtype=np.uint8)
+            img_b = np.zeros((32, 32, 3), dtype=np.uint8)
+
+            with mock.patch.object(vs, "_open_pair_writers", side_effect=_blocking_open):
+                rec = DualVideoRecorder(session_dir, fps=30.0, max_queue=2)
+                # Send first pair so writer pops it and blocks inside _open_pair_writers
+                rec.record(
+                    SyncedPair(
+                        frame_a=TimestampedFrame(frame_id=0, ts=1.0, image=img_a),
+                        frame_b=TimestampedFrame(frame_id=0, ts=1.0, image=img_b),
+                        sync_err_ms=0.0,
+                        sync_lookup_ms=0.0,
+                    )
+                )
+                self.assertTrue(started.wait(timeout=2.0))
+
+                t0 = time.perf_counter()
+                for idx in range(1, 20):
+                    rec.record(
+                        SyncedPair(
+                            frame_a=TimestampedFrame(frame_id=idx, ts=1.0 + idx * 0.03, image=img_a),
+                            frame_b=TimestampedFrame(frame_id=idx, ts=1.0 + idx * 0.03, image=img_b),
+                            sync_err_ms=0.0,
+                            sync_lookup_ms=0.0,
+                        )
+                    )
+                push_elapsed_s = time.perf_counter() - t0
+                dropped_during_burst = rec.frames_dropped
+
+                release.set()
+                summary = rec.close()
+
+            self.assertLess(push_elapsed_s, 0.5)
+            self.assertGreater(dropped_during_burst, 0)
+            self.assertGreater(summary["frames_dropped"], 0)
+            self.assertEqual(summary["frames_written"] + summary["frames_dropped"], 20)
+
+    def test_20_run_stage2_cli_video_flags_and_mutual_exclusion(self) -> None:
+        import contextlib
+        import io
+        import run_stage2_fbt
+
+        defaults = run_stage2_fbt.parse_args([])
+        self.assertIsNone(defaults.record_video_dir)
+        self.assertIsNone(defaults.replay_video_dir)
+        self.assertFalse(defaults.replay_realtime)
+        self.assertFalse(defaults._calibration_explicit)
+        self.assertFalse(defaults._alignment_explicit)
+
+        rec_args = run_stage2_fbt.parse_args(["--record-video-dir", "recordings/test_rec"])
+        self.assertEqual(rec_args.record_video_dir, Path("recordings/test_rec"))
+        self.assertIsNone(rec_args.replay_video_dir)
+        self.assertFalse(rec_args._calibration_explicit)
+
+        rep_args = run_stage2_fbt.parse_args(
+            [
+                "--replay-video-dir",
+                "recordings/test_rep",
+                "--replay-realtime",
+                "--calibration",
+                "custom_cal.toml",
+                "--alignment",
+                "custom_align.json",
+            ]
+        )
+        self.assertEqual(rep_args.replay_video_dir, Path("recordings/test_rep"))
+        self.assertTrue(rep_args.replay_realtime)
+        self.assertTrue(rep_args._calibration_explicit)
+        self.assertTrue(rep_args._alignment_explicit)
+        self.assertEqual(rep_args.calibration, Path("custom_cal.toml"))
+        self.assertEqual(rep_args.alignment, Path("custom_align.json"))
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                run_stage2_fbt.parse_args(
+                    [
+                        "--record-video-dir",
+                        "recordings/a",
+                        "--replay-video-dir",
+                        "recordings/b",
+                    ]
+                )
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

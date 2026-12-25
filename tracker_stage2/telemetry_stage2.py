@@ -84,6 +84,8 @@ class Stage2Telemetry:
         self.osc_messages_sent = 0
         self.osc_packets_dropped = 0
         self.steamvr_totals: dict[str, Any] | None = None
+        self.video_recording: dict[str, Any] | None = None
+        self.video_replay: dict[str, Any] | None = None
 
         self.latest_hz = 0.0
         self.latest_reproj_median_px = float("nan")
@@ -264,6 +266,10 @@ class Stage2Telemetry:
         }
         if self.steamvr_totals is not None:
             summary["steamvr"] = dict(self.steamvr_totals)
+        if self.video_recording is not None:
+            summary["video_recording"] = dict(self.video_recording)
+        if self.video_replay is not None:
+            summary["video_replay"] = dict(self.video_replay)
         return summary
 
     def save_json(self, out_dir: str | Path) -> Path:

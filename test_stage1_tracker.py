@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import ssl
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -20,7 +24,8 @@ from tracker_stage1.calibration import (
     unrotate_points,
 )
 from tracker_stage1.capture import SyncBuffer, TimestampedFrame
-from tracker_stage1.pose_estimator import GPU_EXECUTION_PROVIDERS, Halpe26PoseEstimator
+from tracker_stage1 import pose_estimator as pe
+from tracker_stage1.pose_estimator import GPU_EXECUTION_PROVIDERS, Halpe26PoseEstimator, init_body_with_feet
 
 WORKSPACE_DIR = Path(__file__).resolve().parent
 CALIBRATION_FILE = WORKSPACE_DIR / "calibration.toml"
@@ -251,6 +256,78 @@ translation = [ 1200.0, 100.0, 760.0,]
             f"det={providers['detector']} | pose={providers['pose']} | "
             f"dummy_640x480_ms={gpu_single_frame_ms:.2f} ms"
         )
+
+    def test_6_configure_cuda_dlls_prepends_nvidia_bins_to_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sp_root = Path(tmpdir)
+            bin_dir = sp_root / "nvidia" / "cudnn" / "bin"
+            x64_dir = bin_dir / "x64"
+            x86_64_dir = bin_dir / "x86_64"
+            x64_dir.mkdir(parents=True)
+            x86_64_dir.mkdir(parents=True)
+
+            fake_ort = mock.MagicMock()
+            fake_ort.preload_dlls = mock.MagicMock()
+
+            with (
+                mock.patch.object(pe, "_CUDA_PRELOADED", False),
+                mock.patch.object(pe, "_DLL_DIR_HANDLES", []),
+                mock.patch.object(sys, "platform", "win32"),
+                mock.patch.object(sys, "path", [str(sp_root)]),
+                mock.patch.dict(os.environ, {"PATH": r"C:\Windows\System32"}, clear=False),
+                mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+                mock.patch.object(os, "add_dll_directory", create=True) as mock_add_dir,
+            ):
+                pe.configure_cuda_dlls()
+                parts = os.environ["PATH"].split(os.pathsep)
+                self.assertEqual(parts[0], str(bin_dir))
+                self.assertIn(str(x64_dir), parts[:3])
+                self.assertIn(str(x86_64_dir), parts[:3])
+                self.assertEqual(parts[-1], r"C:\Windows\System32")
+                self.assertEqual(mock_add_dir.call_count, 3)
+
+    def test_7_init_body_with_feet_wraps_ssl_and_url_errors(self) -> None:
+        for exc in (
+            ssl.SSLError("CERTIFICATE_VERIFY_FAILED"),
+            urllib.error.URLError(ssl.SSLError("self-signed certificate in certificate chain")),
+        ):
+            def _boom(**_kwargs):
+                raise exc
+
+            with self.assertRaises(RuntimeError) as ctx:
+                init_body_with_feet(_boom, mode="balanced", device="cuda")
+            msg = str(ctx.exception)
+            self.assertIn("huggingface.co", msg)
+            self.assertIn("Kaspersky", msg)
+            self.assertIn("HTTPS", msg)
+
+    def test_8_cpu_fallback_error_message_includes_cuda_hints(self) -> None:
+        fake_session = mock.MagicMock()
+        fake_session.get_providers.return_value = ["CPUExecutionProvider"]
+        fake_body = mock.MagicMock()
+        fake_body.det_model.session = fake_session
+        fake_body.pose_model.session = fake_session
+
+        fake_ort = mock.MagicMock()
+        fake_ort.get_available_providers.return_value = [
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+        fake_rtmlib = mock.MagicMock()
+        fake_rtmlib.BodyWithFeet.return_value = fake_body
+
+        with (
+            mock.patch.object(pe, "configure_cuda_dlls"),
+            mock.patch.dict(sys.modules, {"onnxruntime": fake_ort, "rtmlib": fake_rtmlib}),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                Halpe26PoseEstimator(mode="balanced", allow_cpu=False)
+
+        msg = str(ctx.exception)
+        self.assertIn("silently fell back to CPUExecutionProvider", msg)
+        self.assertIn("onnxruntime-gpu[cuda,cudnn]", msg)
+        self.assertIn("install.ps1", msg)
+        self.assertIn("CUDA 13", msg)
 
 
 if __name__ == "__main__":

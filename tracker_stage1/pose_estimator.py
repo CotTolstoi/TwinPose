@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import ssl
 import sys
 import time
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -26,22 +29,38 @@ def configure_cuda_dlls() -> None:
     import onnxruntime as ort
 
     if sys.platform == "win32":
+        discovered_dirs: list[str] = []
+        seen_dirs: set[str] = set()
         for sp in sys.path:
             nvidia_dir = Path(sp) / "nvidia"
             if not nvidia_dir.is_dir():
                 continue
             for bin_dir in nvidia_dir.glob("**/bin"):
-                if bin_dir.is_dir():
-                    try:
-                        _DLL_DIR_HANDLES.append(os.add_dll_directory(str(bin_dir)))
-                    except OSError:
-                        pass
-                x64_dir = bin_dir / "x86_64"
-                if x64_dir.is_dir():
-                    try:
-                        _DLL_DIR_HANDLES.append(os.add_dll_directory(str(x64_dir)))
-                    except OSError:
-                        pass
+                for candidate in (bin_dir, bin_dir / "x64", bin_dir / "x86_64"):
+                    if candidate.is_dir():
+                        dir_str = str(candidate)
+                        norm_key = os.path.normcase(os.path.normpath(dir_str))
+                        if norm_key not in seen_dirs:
+                            seen_dirs.add(norm_key)
+                            discovered_dirs.append(dir_str)
+                        try:
+                            _DLL_DIR_HANDLES.append(os.add_dll_directory(dir_str))
+                        except OSError:
+                            pass
+
+        if discovered_dirs:
+            current_path = os.environ.get("PATH", "")
+            current_parts = [p for p in current_path.split(os.pathsep) if p]
+            existing_norm = {
+                os.path.normcase(os.path.normpath(p)) for p in current_parts
+            }
+            prepend_parts = [
+                d
+                for d in discovered_dirs
+                if os.path.normcase(os.path.normpath(d)) not in existing_norm
+            ]
+            if prepend_parts:
+                os.environ["PATH"] = os.pathsep.join(prepend_parts + current_parts)
 
     if hasattr(ort, "preload_dlls"):
         try:
@@ -51,6 +70,32 @@ def configure_cuda_dlls() -> None:
             pass
 
     _CUDA_PRELOADED = True
+
+
+def init_body_with_feet(
+    body_cls: Any,
+    *,
+    mode: str,
+    device: str,
+    backend: str = "onnxruntime",
+    to_openpose: bool = False,
+) -> Any:
+    """Instantiate rtmlib BodyWithFeet with user-friendly network/SSL download errors."""
+    try:
+        return body_cls(
+            to_openpose=to_openpose,
+            mode=mode,
+            backend=backend,
+            device=device,
+        )
+    except (urllib.error.URLError, ssl.SSLError) as exc:
+        raise RuntimeError(
+            "Failed to download pose models from huggingface.co due to an SSL/network error: "
+            f"{exc}. "
+            "Model downloads from huggingface.co may be blocked by antivirus HTTPS inspection "
+            "(e.g. Kaspersky) or by a proxy/firewall. Add an exception for huggingface.co "
+            "or temporarily disable HTTPS scanning and retry."
+        ) from exc
 
 
 @dataclass(slots=True)
@@ -93,7 +138,8 @@ class Halpe26PoseEstimator:
             )
 
         device = "cuda" if has_gpu_avail else "cpu"
-        self._model = BodyWithFeet(
+        self._model = init_body_with_feet(
+            BodyWithFeet,
             to_openpose=False,
             mode=mode,
             backend="onnxruntime",
@@ -118,7 +164,8 @@ class Halpe26PoseEstimator:
                 f"  detector providers: {det_providers}\n"
                 f"  pose providers:     {pose_providers}\n"
                 f"  available:          {available}\n"
-                "Verify NVIDIA CUDA/cuDNN DLLs match onnxruntime-gpu's CUDA version, "
+                "Verify onnxruntime-gpu[cuda,cudnn] is installed cleanly (or run install.ps1) "
+                "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
                 "or explicitly pass --allow-cpu."
             )
 

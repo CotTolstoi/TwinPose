@@ -11,7 +11,11 @@ from tracker_stage1.pose_estimator import (
     GPU_EXECUTION_PROVIDERS,
     POSE_MODES,
     configure_cuda_dlls,
+    init_body_with_feet,
 )
+
+
+LOWER_BODY_JOINT_INDICES: tuple[int, ...] = (13, 14, 15, 16)
 
 
 @dataclass(slots=True)
@@ -94,14 +98,23 @@ class RoiPoseTracker:
         mode: str = "balanced",
         roi_pad: float = 0.30,
         roi_min_joints: int = 6,
-        redetect_interval: int = 0,
+        redetect_interval: int = 45,
         score_thresh: float = 0.30,
         allow_cpu: bool = False,
+        lower_missing_frames: int = 3,
+        height_shrink_ratio: float = 0.60,
+        lower_redetect_cooldown: int = 15,
     ) -> None:
         if mode not in POSE_MODES:
             raise ValueError(f"Unsupported pose mode {mode!r}; expected one of {POSE_MODES}")
         if roi_min_joints < 3:
             raise ValueError(f"roi_min_joints must be >= 3, got {roi_min_joints}")
+        if lower_missing_frames < 1:
+            raise ValueError(f"lower_missing_frames must be >= 1, got {lower_missing_frames}")
+        if not (0.0 <= height_shrink_ratio <= 1.0):
+            raise ValueError(f"height_shrink_ratio must be in [0.0, 1.0], got {height_shrink_ratio}")
+        if lower_redetect_cooldown < 0:
+            raise ValueError(f"lower_redetect_cooldown must be >= 0, got {lower_redetect_cooldown}")
 
         configure_cuda_dlls()
         import onnxruntime as ort
@@ -118,7 +131,8 @@ class RoiPoseTracker:
             )
 
         device = "cuda" if has_gpu_avail else "cpu"
-        self._model = BodyWithFeet(
+        self._model = init_body_with_feet(
+            BodyWithFeet,
             to_openpose=False,
             mode=mode,
             backend="onnxruntime",
@@ -130,6 +144,9 @@ class RoiPoseTracker:
         self.redetect_interval = int(redetect_interval)
         self.score_thresh = float(score_thresh)
         self.allow_cpu = bool(allow_cpu)
+        self.lower_missing_frames = int(lower_missing_frames)
+        self.height_shrink_ratio = float(height_shrink_ratio)
+        self.lower_redetect_cooldown = int(lower_redetect_cooldown)
 
         det_providers = list(self._model.det_model.session.get_providers())
         pose_providers = list(self._model.pose_model.session.get_providers())
@@ -145,13 +162,21 @@ class RoiPoseTracker:
                 "ONNX Runtime silently fell back to CPUExecutionProvider instead of GPU!\n"
                 f"  detector providers: {det_providers}\n"
                 f"  pose providers:     {pose_providers}\n"
-                f"  available:          {available}"
+                f"  available:          {available}\n"
+                "Verify onnxruntime-gpu[cuda,cudnn] is installed cleanly (or run install.ps1) "
+                "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
+                "or explicitly pass --allow-cpu."
             )
 
         self._cam_bboxes: dict[str, np.ndarray | None] = {}
         self._cam_frames: dict[str, int] = {}
+        self._cam_missing_lower_frames: dict[str, int] = {}
+        self._cam_ref_height: dict[str, float] = {}
+        self._cam_redetect_cooldown: dict[str, int] = {}
+        self._cam_force_next_yolox: dict[str, bool] = {}
         self.roi_hits: dict[str, int] = {}
         self.yolox_calls: dict[str, int] = {}
+        self.forced_lower_redetects: dict[str, int] = {}
 
     @property
     def active_providers(self) -> dict[str, list[str]]:
@@ -170,18 +195,28 @@ class RoiPoseTracker:
     def reset_camera(self, camera_key: str) -> None:
         self._cam_bboxes[camera_key] = None
         self._cam_frames[camera_key] = 0
+        self._cam_missing_lower_frames[camera_key] = 0
+        self._cam_ref_height.pop(camera_key, None)
+        self._cam_redetect_cooldown[camera_key] = 0
+        self._cam_force_next_yolox[camera_key] = False
 
     def get_stats(self) -> dict[str, dict[str, float | int]]:
         stats: dict[str, dict[str, float | int]] = {}
-        keys = set(self.roi_hits.keys()) | set(self.yolox_calls.keys())
+        keys = (
+            set(self.roi_hits.keys())
+            | set(self.yolox_calls.keys())
+            | set(self.forced_lower_redetects.keys())
+        )
         for k in sorted(keys):
             hits = self.roi_hits.get(k, 0)
             yols = self.yolox_calls.get(k, 0)
+            forced_lower = self.forced_lower_redetects.get(k, 0)
             total = hits + yols
             stats[k] = {
                 "roi_hits": hits,
                 "yolox_calls": yols,
                 "roi_hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+                "forced_lower_redetects": forced_lower,
             }
         return stats
 
@@ -208,14 +243,32 @@ class RoiPoseTracker:
         frame_idx = self._cam_frames.get(camera_key, 0)
         self._cam_frames[camera_key] = frame_idx + 1
 
+        cooldown = self._cam_redetect_cooldown.get(camera_key, 0)
+        if cooldown > 0:
+            cooldown -= 1
+        self._cam_redetect_cooldown[camera_key] = cooldown
+
         cached_bbox = self._cam_bboxes.get(camera_key)
-        periodic_redetect = self.redetect_interval > 0 and (frame_idx % self.redetect_interval == 0)
-        need_yolox = force_yolox or (cached_bbox is None) or periodic_redetect
+        forced_lower = self._cam_force_next_yolox.get(camera_key, False)
+        periodic_redetect = (
+            self.redetect_interval > 0
+            and frame_idx > 0
+            and (frame_idx % self.redetect_interval == 0)
+        )
+        need_yolox = force_yolox or forced_lower or (cached_bbox is None) or periodic_redetect
 
         used_yolox = False
         if need_yolox:
             used_yolox = True
             self.yolox_calls[camera_key] = self.yolox_calls.get(camera_key, 0) + 1
+            if forced_lower:
+                self.forced_lower_redetects[camera_key] = (
+                    self.forced_lower_redetects.get(camera_key, 0) + 1
+                )
+                self._cam_force_next_yolox[camera_key] = False
+                self._cam_missing_lower_frames[camera_key] = 0
+                cooldown = self.lower_redetect_cooldown
+                self._cam_redetect_cooldown[camera_key] = cooldown
             raw_bboxes = self._model.det_model(img_bgr)
             bbox = self._select_primary_bbox(raw_bboxes)
             if bbox is None:
@@ -246,6 +299,46 @@ class RoiPoseTracker:
             pad_ratio=self.roi_pad,
             prev_bbox=bbox if not used_yolox else None,
         )
+
+        if next_bbox is not None:
+            lower_idx = list(LOWER_BODY_JOINT_INDICES)
+            lower_scores = scores_single[lower_idx]
+            lower_kpts = kpts_single[lower_idx]
+            lower_visible = bool(
+                np.any((lower_scores >= self.score_thresh) & np.all(np.isfinite(lower_kpts), axis=1))
+            )
+
+            if lower_visible:
+                missing_lower = 0
+                self._cam_missing_lower_frames[camera_key] = 0
+            else:
+                missing_lower = self._cam_missing_lower_frames.get(camera_key, 0) + 1
+                self._cam_missing_lower_frames[camera_key] = missing_lower
+                if missing_lower < self.lower_missing_frames:
+                    next_bbox = next_bbox.copy()
+                    next_bbox[3] = min(float(h), max(float(next_bbox[3]), float(bbox[3])))
+
+            curr_h = float(next_bbox[3] - next_bbox[1])
+            prev_ref_h = self._cam_ref_height.get(camera_key, 0.0)
+            height_shrunk = (
+                not used_yolox
+                and self.height_shrink_ratio > 0.0
+                and prev_ref_h > 0.0
+                and curr_h < (self.height_shrink_ratio * prev_ref_h)
+            )
+
+            if lower_visible:
+                if used_yolox or prev_ref_h <= 0.0:
+                    self._cam_ref_height[camera_key] = curr_h
+                elif not height_shrunk:
+                    self._cam_ref_height[camera_key] = 0.85 * prev_ref_h + 0.15 * curr_h
+
+            if (missing_lower >= self.lower_missing_frames or height_shrunk) and cooldown == 0:
+                self._cam_force_next_yolox[camera_key] = True
+        else:
+            self._cam_missing_lower_frames[camera_key] = 0
+            self._cam_force_next_yolox[camera_key] = False
+
         self._cam_bboxes[camera_key] = next_bbox
 
         infer_ms = (time.perf_counter() - t0) * 1000.0

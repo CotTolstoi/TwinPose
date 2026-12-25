@@ -159,3 +159,180 @@ def test_launcher_window_camera_type_switching(tmp_path: Path) -> None:
 
     win.close()
     app.processEvents()
+
+
+def test_version_and_defaults() -> None:
+    assert tl.APP_VERSION == "0.1.1"
+    cfg = tl.LauncherConfig()
+    assert cfg.profile == "3pt"
+    assert cfg.allow_cpu is False
+    assert cfg.redetect_interval == 45
+
+
+def test_tracking_command_redetect_interval_default_and_zero() -> None:
+    cmd_default = tl.build_tracking_command(tl.LauncherConfig(), python_exe="python")
+    idx_default = cmd_default.index("--redetect-interval")
+    assert cmd_default[idx_default + 1] == "45"
+
+    cmd_zero = tl.build_tracking_command(tl.LauncherConfig(redetect_interval=0), python_exe="python")
+    idx_zero = cmd_zero.index("--redetect-interval")
+    assert cmd_zero[idx_zero + 1] == "0"
+
+
+def test_tracking_command_allow_cpu_flag() -> None:
+    cfg_gpu = tl.LauncherConfig(allow_cpu=False)
+    assert "--allow-cpu" not in tl.build_tracking_command(cfg_gpu, python_exe="python")
+
+    cfg_cpu = tl.LauncherConfig(allow_cpu=True)
+    assert "--allow-cpu" in tl.build_tracking_command(cfg_cpu, python_exe="python")
+
+
+def test_launcher_preflight_blocks_missing_calibration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "twinpose_config.json"
+    win = tl.TwinPoseLauncher(config_path=cfg_path)
+
+    started: list[tuple[str, list[str]]] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(win, "_start_managed_command", lambda name, cmd: started.append((name, cmd)))
+    monkeypatch.setattr(
+        tl.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: warnings.append(text),
+    )
+    monkeypatch.setattr(
+        tl,
+        "check_preflight_status",
+        lambda _root: {
+            "intrinsics": False,
+            "calibration": False,
+            "alignment": False,
+            "slimevr_pipe": False,
+        },
+    )
+
+    win._run_tracking()
+    assert started == []
+    assert len(warnings) == 1
+    assert "Mono A -> Mono B -> Delay/Sync -> Stereo Calibrate" in warnings[0]
+    assert "calibration.toml" in win._log_view.toPlainText()
+
+    win.close()
+    app.processEvents()
+
+
+def test_launcher_preflight_warns_missing_alignment_and_passes_allow_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "twinpose_config.json"
+    win = tl.TwinPoseLauncher(config_path=cfg_path)
+
+    started: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(win, "_start_managed_command", lambda name, cmd: started.append((name, cmd)))
+    monkeypatch.setattr(
+        tl,
+        "check_preflight_status",
+        lambda _root: {
+            "intrinsics": True,
+            "calibration": True,
+            "alignment": False,
+            "slimevr_pipe": False,
+        },
+    )
+
+    assert win._allow_cpu_chk.isChecked() is False
+    win._allow_cpu_chk.setChecked(True)
+    win._run_tracking()
+
+    assert len(started) == 1
+    assert "--allow-cpu" in started[0][1]
+    assert "tpose_alignment.json" in win._log_view.toPlainText()
+
+    win.close()
+    app.processEvents()
+
+
+def test_tracking_command_record_video_dir() -> None:
+    import re
+
+    cfg = tl.LauncherConfig(record_video=True, replay_video_dir="")
+    cmd = tl.build_tracking_command(cfg, python_exe="python")
+    assert "--record-video-dir" in cmd
+    assert "--replay-video-dir" not in cmd
+    idx = cmd.index("--record-video-dir")
+    assert re.fullmatch(r"recordings/session_\d{8}_\d{6}", cmd[idx + 1])
+
+
+def test_tracking_command_replay_video_dir() -> None:
+    cfg = tl.LauncherConfig(
+        cam_a="http://192.168.0.199:8080/video",
+        cam_b="http://192.168.0.49:8080/video",
+        record_video=True,
+        replay_video_dir="recordings/session_test",
+    )
+    cmd = tl.build_tracking_command(cfg, python_exe="python")
+    assert "--replay-video-dir" in cmd
+    idx = cmd.index("--replay-video-dir")
+    assert cmd[idx + 1] == "recordings/session_test"
+    assert "--record-video-dir" not in cmd
+    assert "--calibration" not in cmd
+    assert "--alignment" not in cmd
+    assert "--cam0" not in cmd
+    assert "--cam1" not in cmd
+
+
+def test_launcher_preflight_allows_replay_with_session_calibration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "twinpose_config.json"
+    session_dir = tmp_path / "session_with_cal"
+    session_dir.mkdir()
+    (session_dir / "calibration.toml").write_text("[metadata]\nversion = 1\n", encoding="utf-8")
+
+    win = tl.TwinPoseLauncher(config_path=cfg_path)
+    started: list[tuple[str, list[str]]] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(win, "_start_managed_command", lambda name, cmd: started.append((name, cmd)))
+    monkeypatch.setattr(
+        tl.QMessageBox,
+        "warning",
+        lambda _parent, _title, text: warnings.append(text),
+    )
+    monkeypatch.setattr(
+        tl,
+        "check_preflight_status",
+        lambda _root: {
+            "intrinsics": False,
+            "calibration": False,
+            "alignment": False,
+            "slimevr_pipe": False,
+        },
+    )
+
+    win._replay_video_dir_edit.setText(str(session_dir))
+    win._record_video_chk.setChecked(True)
+    win._run_tracking()
+
+    assert warnings == []
+    assert len(started) == 1
+    cmd = started[0][1]
+    assert "--replay-video-dir" in cmd
+    assert cmd[cmd.index("--replay-video-dir") + 1] == str(session_dir)
+    assert "--record-video-dir" not in cmd
+    assert "tpose_alignment.json" in win._log_view.toPlainText()
+
+    # Empty session folder without calibration.toml anywhere is still blocked
+    empty_session = tmp_path / "session_no_cal"
+    empty_session.mkdir()
+    started.clear()
+    win._replay_video_dir_edit.setText(str(empty_session))
+    win._run_tracking()
+    assert started == []
+    assert len(warnings) == 1
+
+    win.close()
+    app.processEvents()
