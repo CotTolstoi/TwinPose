@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import ssl
 import sys
 import time
 import urllib.error
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +19,9 @@ import numpy as np
 _DLL_DIR_HANDLES: list[object] = []
 _CUDA_PRELOADED = False
 
-GPU_EXECUTION_PROVIDERS = ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+NVIDIA_EXECUTION_PROVIDERS = ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+DML_EXECUTION_PROVIDER = "DmlExecutionProvider"  # AMD / Intel GPUs through DirectX 12
+GPU_EXECUTION_PROVIDERS = (*NVIDIA_EXECUTION_PROVIDERS, DML_EXECUTION_PROVIDER)
 POSE_MODES = ("lightweight", "balanced", "performance")
 
 
@@ -72,6 +77,132 @@ def configure_cuda_dlls() -> None:
     _CUDA_PRELOADED = True
 
 
+def _ort_packages_besides_directml() -> list[str]:
+    """Return installed onnxruntime builds that overwrite onnxruntime-directml's files."""
+    found = []
+    for name in ("onnxruntime", "onnxruntime-gpu"):
+        try:
+            importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        found.append(name)
+    return found
+
+
+def select_device(available: Sequence[str], allow_cpu: bool = False) -> str:
+    """Pick the rtmlib device for the installed onnxruntime build: CUDA first, then DirectML, then CPU."""
+    if any(p in available for p in NVIDIA_EXECUTION_PROVIDERS):
+        return "cuda"
+    if DML_EXECUTION_PROVIDER in available:
+        conflicts = _ort_packages_besides_directml()
+        if conflicts:
+            raise RuntimeError(
+                f"onnxruntime-directml shares this Python environment with {', '.join(conflicts)}. "
+                "These packages overwrite each other's files, so only one may be installed. "
+                "NVIDIA: run install.ps1. AMD/Intel: run install.ps1 -DirectML, which uses its own environment."
+            )
+        return "dml"
+    if not allow_cpu:
+        raise RuntimeError(
+            "No GPU execution provider is available in onnxruntime. "
+            f"Available providers: {list(available)}. "
+            "Install onnxruntime-gpu and matching CUDA/cuDNN runtime packages, "
+            "or run install.ps1 -DirectML for an AMD/Intel GPU, "
+            "or pass --allow-cpu to run on CPU."
+        )
+    return "cpu"
+
+
+def cpu_fallback_error(
+    device: str,
+    det_providers: Sequence[str],
+    pose_providers: Sequence[str],
+    available: Sequence[str],
+) -> RuntimeError:
+    """Build the error for a session that was asked to run on a GPU but ended up on the CPU."""
+    if device == "dml":
+        hint = (
+            "DirectML could not use a GPU. Check that the graphics card supports DirectX 12 "
+            "and that its AMD/Intel driver is up to date, re-run install.ps1 -DirectML, "
+        )
+    else:
+        hint = (
+            "Verify onnxruntime-gpu[cuda,cudnn] is installed cleanly (or run install.ps1) "
+            "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
+        )
+    return RuntimeError(
+        "ONNX Runtime silently fell back to CPUExecutionProvider instead of GPU!\n"
+        f"  detector providers: {det_providers}\n"
+        f"  pose providers:     {pose_providers}\n"
+        f"  available:          {available}\n"
+        f"{hint}or explicitly pass --allow-cpu."
+    )
+
+
+# On laptops with two GPUs the default adapter is usually the integrated one.
+_DML_PROVIDER = (DML_EXECUTION_PROVIDER, {"performance_preference": "high_performance"})
+
+
+class DmlBatchSessions:
+    """Stands in for one InferenceSession with a dynamic batch, keeping a DirectML session per batch size.
+
+    A DirectML session is compiled for the first batch size it runs; every later run with another size
+    is compiled again and takes over 100 ms instead of about 10 ms.
+    """
+
+    def __init__(self, session: Any, model_path: str) -> None:
+        self._model_path = model_path
+        self._inputs = session.get_inputs()
+        self._outputs = session.get_outputs()
+        self._providers = session.get_providers()
+        self._by_batch: dict[int, Any] = {}
+
+    def get_inputs(self) -> list[Any]:
+        return self._inputs
+
+    def get_outputs(self) -> list[Any]:
+        return self._outputs
+
+    def get_providers(self) -> list[str]:
+        return self._providers
+
+    def run(self, output_names: Sequence[str] | None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        batch = len(feed[self._inputs[0].name])
+        session = self._by_batch.get(batch)
+        if session is None:
+            session = self._by_batch[batch] = self._create(batch)
+        return session.run(output_names, feed)
+
+    def _create(self, batch: int) -> Any:
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        batch_dim = self._inputs[0].shape[0]
+        if isinstance(batch_dim, str):
+            options.add_free_dimension_override_by_name(batch_dim, batch)
+        session = ort.InferenceSession(self._model_path, options, providers=[_DML_PROVIDER])
+        if DML_EXECUTION_PROVIDER not in session.get_providers():
+            raise RuntimeError(
+                f"DirectML could not load the pose model for batch size {batch} (see the error above); "
+                "the graphics card may be out of memory."
+            )
+        return session
+
+
+def _init_dml_model(body_cls: Any, **kwargs: Any) -> Any:
+    from rtmlib.tools.base import RTMLIB_SETTINGS
+
+    # rtmlib only knows CUDA, ROCm and CoreML by name.
+    RTMLIB_SETTINGS["onnxruntime"]["dml"] = _DML_PROVIDER
+    model = body_cls(**kwargs)
+    pose = model.pose_model
+    if DML_EXECUTION_PROVIDER in pose.session.get_providers() and not isinstance(
+        pose.session.get_inputs()[0].shape[0], int
+    ):
+        pose.session = DmlBatchSessions(pose.session, pose.onnx_model)
+    return model
+
+
 def init_body_with_feet(
     body_cls: Any,
     *,
@@ -81,8 +212,9 @@ def init_body_with_feet(
     to_openpose: bool = False,
 ) -> Any:
     """Instantiate rtmlib BodyWithFeet with user-friendly network/SSL download errors."""
+    create = partial(_init_dml_model, body_cls) if device == "dml" else body_cls
     try:
-        return body_cls(
+        return create(
             to_openpose=to_openpose,
             mode=mode,
             backend=backend,
@@ -128,16 +260,7 @@ class Halpe26PoseEstimator:
         from rtmlib import BodyWithFeet
 
         available = ort.get_available_providers()
-        has_gpu_avail = any(p in available for p in GPU_EXECUTION_PROVIDERS)
-        if not has_gpu_avail and not allow_cpu:
-            raise RuntimeError(
-                "No GPU execution provider is available in onnxruntime. "
-                f"Available providers: {available}. "
-                "Install onnxruntime-gpu and matching CUDA/cuDNN runtime packages, "
-                "or pass --allow-cpu to run on CPU."
-            )
-
-        device = "cuda" if has_gpu_avail else "cpu"
+        device = select_device(available, allow_cpu)
         self._model = init_body_with_feet(
             BodyWithFeet,
             to_openpose=False,
@@ -159,15 +282,7 @@ class Halpe26PoseEstimator:
         det_on_gpu = any(p in det_providers for p in GPU_EXECUTION_PROVIDERS)
         pose_on_gpu = any(p in pose_providers for p in GPU_EXECUTION_PROVIDERS)
         if (not det_on_gpu or not pose_on_gpu) and not allow_cpu:
-            raise RuntimeError(
-                "ONNX Runtime silently fell back to CPUExecutionProvider instead of GPU!\n"
-                f"  detector providers: {det_providers}\n"
-                f"  pose providers:     {pose_providers}\n"
-                f"  available:          {available}\n"
-                "Verify onnxruntime-gpu[cuda,cudnn] is installed cleanly (or run install.ps1) "
-                "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
-                "or explicitly pass --allow-cpu."
-            )
+            raise cpu_fallback_error(device, det_providers, pose_providers, available)
 
         self._cam_counters: dict[str, int] = {}
         self._cam_bboxes: dict[str, np.ndarray | None] = {}

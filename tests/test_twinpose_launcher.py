@@ -336,3 +336,87 @@ def test_launcher_preflight_allows_replay_with_session_calibration(
 
     win.close()
     app.processEvents()
+
+
+@pytest.mark.parametrize(
+    ("cam_a", "cam_b", "same"),
+    [
+        ("twincam://usb/S1", "twincam://usb/S1?iso=400", True),
+        ("twincam://usb", "twincam://usb/S1", True),
+        ("twincam://usb", "twincam://usb", True),
+        ("twincam://usb/S1", "twincam://usb/S2", False),
+        ("twincam://10.0.0.1", "twincam://10.0.0.1:8090?fps=60", True),
+        ("twincam://10.0.0.1", "twincam://10.0.0.2", False),
+        ("twincam://10.0.0.1", "twincam://usb/S1", False),
+        ("twincam://10.0.0.1?typo=1", "twincam://10.0.0.1", False),
+        ("0", "0", True),
+        ("http://10.0.0.1:8080/video", "twincam://10.0.0.2", False),
+        ("", "", False),
+    ],
+)
+def test_same_camera(cam_a: str, cam_b: str, same: bool) -> None:
+    assert tl.same_camera(cam_a, cam_b) is same
+
+
+def test_one_phone_on_both_sides_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    win = tl.TwinPoseLauncher(config_path=tmp_path / "twinpose_config.json")
+    started: list[str] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(win, "_start_managed_command", lambda name, _cmd: started.append(name))
+    monkeypatch.setattr(tl.QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    status = dict.fromkeys(("intrinsics", "calibration", "alignment", "slimevr_pipe"), True)
+    monkeypatch.setattr(tl, "check_preflight_status", lambda _root: status)
+
+    def write_profile(serial_b: str) -> None:
+        cameras = {"a": {"address": "usb/S1"}, "b": {"address": f"usb/{serial_b}"}}
+        (tmp_path / "profiles.json").write_text(json.dumps({"active": "P", "profiles": {"P": cameras}}))
+
+    write_profile("S1")
+    win._use_twincam_profile(tmp_path / "profiles.json")
+    assert len(warnings) == 1 and "same camera" in warnings[0]
+    assert win._cam_a_edit.text() == win._cam_b_edit.text() == ""
+
+    win._cam_a_edit.setText("twincam://usb")
+    win._cam_b_edit.setText("twincam://usb/S1")
+    for run in (win._run_tracking, win._run_stereo, win._run_sync_probe):
+        run()
+    assert started == [] and len(warnings) == 4
+
+    write_profile("S2")
+    win._use_twincam_profile(tmp_path / "profiles.json")
+    for run in (win._run_tracking, win._run_stereo, win._run_sync_probe):
+        run()
+    assert len(started) == 3 and len(warnings) == 4
+    win.close()
+    app.processEvents()
+
+
+def test_high_calibration_error_is_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(tl, "REPO_ROOT", tmp_path)
+    calibration = tmp_path / "calibration.toml"
+    calibration.write_text("[metadata]\nreprojection_error_px = 12.3\n")
+    win = tl.TwinPoseLauncher(config_path=tmp_path / "twinpose_config.json")
+    started: list[str] = []
+    monkeypatch.setattr(win, "_start_managed_command", lambda name, _cmd: started.append(name))
+    assert "High error (12.3 px)" in win._chip_calibration._text.text()
+    win._run_tracking()
+    assert len(started) == 1 and "reprojection error of 12.3 px" in win._log_view.toPlainText()
+
+    # A replayed session brings its own calibration.
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "calibration.toml").write_text("[metadata]\nreprojection_error_px = 0.4\n")
+    win._log_view.clear()
+    win._replay_video_dir_edit.setText(str(session))
+    win._run_tracking()
+    assert len(started) == 2 and "reprojection error" not in win._log_view.toPlainText()
+
+    for text in ("[metadata]\nreprojection_error_px = 10.0\n", "[metadata]\n", "metadata = 1\n", "not toml"):
+        calibration.write_text(text)
+        assert tl.high_calibration_error_px(calibration) is None
+    win.refresh_preflight()
+    assert "OK" in win._chip_calibration._text.text()
+    win.close()
+    app.processEvents()

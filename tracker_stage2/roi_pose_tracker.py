@@ -12,7 +12,9 @@ from tracker_stage1.pose_estimator import (
     GPU_EXECUTION_PROVIDERS,
     POSE_MODES,
     configure_cuda_dlls,
+    cpu_fallback_error,
     init_body_with_feet,
+    select_device,
 )
 
 from .pose_batch import POSE_TTA_MODES, BatchedRTMPose
@@ -127,16 +129,7 @@ class RoiPoseTracker:
         from rtmlib import BodyWithFeet
 
         available = ort.get_available_providers()
-        has_gpu_avail = any(p in available for p in GPU_EXECUTION_PROVIDERS)
-        if not has_gpu_avail and not allow_cpu:
-            raise RuntimeError(
-                "No GPU execution provider is available in onnxruntime. "
-                f"Available providers: {available}. "
-                "Install onnxruntime-gpu and matching CUDA/cuDNN runtime packages, "
-                "or pass --allow-cpu to run on CPU."
-            )
-
-        device = "cuda" if has_gpu_avail else "cpu"
+        device = select_device(available, allow_cpu)
         self._model = init_body_with_feet(
             BodyWithFeet,
             to_openpose=False,
@@ -164,15 +157,7 @@ class RoiPoseTracker:
         det_on_gpu = any(p in det_providers for p in GPU_EXECUTION_PROVIDERS)
         pose_on_gpu = any(p in pose_providers for p in GPU_EXECUTION_PROVIDERS)
         if (not det_on_gpu or not pose_on_gpu) and not allow_cpu:
-            raise RuntimeError(
-                "ONNX Runtime silently fell back to CPUExecutionProvider instead of GPU!\n"
-                f"  detector providers: {det_providers}\n"
-                f"  pose providers:     {pose_providers}\n"
-                f"  available:          {available}\n"
-                "Verify onnxruntime-gpu[cuda,cudnn] is installed cleanly (or run install.ps1) "
-                "and check that your NVIDIA driver is up to date (CUDA 13 support is required for ORT 1.32+), "
-                "or explicitly pass --allow-cpu."
-            )
+            raise cpu_fallback_error(device, det_providers, pose_providers, available)
 
         # Averaging extra crops is nearly free on a GPU but multiplies the cost on a CPU.
         self.pose_tta = pose_tta if pose_on_gpu else "off"

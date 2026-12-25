@@ -14,7 +14,7 @@ py -m pip install -r requirements.txt         # adds PyAV, the H.264 decoder
 Open TwinCam on the phone and keep it on screen. It shows the address to use as `--cam0` / `--cam1`:
 
 ```powershell
-py run_stage2_fbt.py --cam0 "twincam://192.168.31.5:8090?iso=6400" --cam1 "twincam://192.168.31.252:8090?iso=3200" ...
+py run_stage2_fbt.py --cam0 "twincam://192.0.2.5:8090?iso=6400" --cam1 "twincam://192.0.2.6:8090?iso=3200" ...
 ```
 
 The easiest way to choose settings is **`py twincam_control.py`** (or *TwinCam Control...* in the launcher): live picture of both phones, sliders, automatic ISO and focus, profiles. It also works while the tracker runs, then without the picture. *Use TwinCam Profile* in the launcher takes the saved addresses.

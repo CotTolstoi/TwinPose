@@ -85,7 +85,7 @@ FOCUS_STEPS = (0.0, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.3, 1.7, 2.2, 3.0)
 
 
 def split_address(text: str) -> tuple[str, dict[str, Any]]:
-    """Accept "192.168.1.5", "usb", "usb/SERIAL" or a full twincam:// URL; return the address and its settings."""
+    """Accept "192.0.2.5", "usb", "usb/SERIAL" or a full twincam:// URL; return the address and its settings."""
     text = text.strip()
     url = text if "://" in text else f"twincam://{text}"
     host, port, config = parse_twincam_url(url)
@@ -551,7 +551,7 @@ class CameraPanel(QGroupBox):
         self._address.setEditable(True)
         self._address.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._address.lineEdit().editingFinished.connect(self._address_edited)
-        self._address.lineEdit().setPlaceholderText("Phone address, for example 192.168.31.252, or usb")
+        self._address.lineEdit().setPlaceholderText("Phone address, for example 192.0.2.5, or usb")
         self._find_btn = QPushButton("Find USB")
         self._find_btn.clicked.connect(self.find_devices)
         self._connect_btn = QPushButton("Connect")

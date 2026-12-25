@@ -1190,7 +1190,7 @@ class TestStage2FBT(unittest.TestCase):
                     pass
 
             def _fail_mp4v(filename: str, *args: object, **kwargs: object) -> object:
-                if str(filename).endswith(".mp4"):
+                if args[0] == cv2.VideoWriter_fourcc(*"mp4v"):
                     return _ClosedWriter()
                 return real_writer(filename, *args, **kwargs)
 

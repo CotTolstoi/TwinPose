@@ -62,9 +62,12 @@ def _open_pair_writers(
     size_a: tuple[int, int],
     size_b: tuple[int, int],
 ) -> tuple[cv2.VideoWriter, cv2.VideoWriter, str, str, str]:
-    """Open dual cv2.VideoWriter instances using mp4v with automatic MJPG fallback."""
+    """Open dual cv2.VideoWriter instances using mp4v with automatic MJPG fallback.
+
+    AVI rather than MP4: an MP4 is unreadable until it is closed, an AVI keeps what was written before a crash.
+    """
     candidates = (
-        ("mp4v", "cam_a.mp4", "cam_b.mp4"),
+        ("mp4v", "cam_a.avi", "cam_b.avi"),
         ("MJPG", "cam_a.avi", "cam_b.avi"),
     )
     errors: list[str] = []
@@ -165,6 +168,10 @@ class DualVideoRecorder:
         with self._lock:
             return self._codec
 
+    def update_alignment(self, alignment_path: str | Path) -> None:
+        """Replace the session's copy after a T-pose captured while recording, because replay picks that copy up."""
+        self._copied_alignment = _copy_if_exists(alignment_path, self.output_dir / ALIGNMENT_FILENAME)
+
     def record(self, pair: SyncedPair) -> bool:
         """Enqueue a SyncedPair without blocking the tracking loop.
 
@@ -234,6 +241,7 @@ class DualVideoRecorder:
                                 self._height_a = h_a
                                 self._width_b = w_b
                                 self._height_b = h_b
+                            self._write_meta()  # a killed process never reaches close()
                         elif (
                             w_a != self._width_a
                             or h_a != self._height_a
@@ -256,6 +264,7 @@ class DualVideoRecorder:
                                 repr(sync_err_ms),
                             ]
                         )
+                        csv_file.flush()
                         pair_idx += 1
                         with self._lock:
                             self._frames_written += 1
@@ -299,6 +308,14 @@ class DualVideoRecorder:
             payload["error"] = writer_error
         return payload
 
+    def _write_meta(self) -> None:
+        temporary = self.meta_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(self.build_meta(), indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+        temporary.replace(self.meta_path)
+
     def summary(self) -> dict[str, Any]:
         """Return compact recorder stats for stage2_summary.json and logs."""
         meta = self.build_meta()
@@ -331,11 +348,7 @@ class DualVideoRecorder:
                 file=sys.stderr,
             )
 
-        meta = self.build_meta()
-        self.meta_path.write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
+        self._write_meta()
         return self.summary()
 
     def __enter__(self) -> "DualVideoRecorder":
@@ -367,8 +380,8 @@ class DualVideoReader:
         with self.timestamps_path.open("r", newline="", encoding="utf-8") as csv_file:
             reader = csv.DictReader(csv_file)
             for row in reader:
-                self._rows.append(
-                    (
+                try:
+                    values = (
                         int(row["pair_idx"]),
                         int(row["frame_id_a"]),
                         int(row["frame_id_b"]),
@@ -376,7 +389,11 @@ class DualVideoReader:
                         float(row["ts_b"]),
                         float(row["sync_err_ms"]),
                     )
-                )
+                except (TypeError, ValueError):
+                    if next(reader, None) is not None:
+                        raise
+                    break  # power was lost while the last row was written
+                self._rows.append(values)
 
         cam_a_file = self.meta.get("cam_a_file")
         cam_b_file = self.meta.get("cam_b_file")
@@ -428,9 +445,9 @@ class DualVideoReader:
         if self._closed or not self._rows or self._cap_a is None or self._cap_b is None:
             return
 
-        if self._pos != 0:
-            self._cap_a.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            self._cap_b.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        if self._pos != 0:  # reopen: a recording that was cut off has no index to seek with
+            self._cap_a.open(str(self.session_dir / str(self.meta["cam_a_file"])))
+            self._cap_b.open(str(self.session_dir / str(self.meta["cam_b_file"])))
             self._pos = 0
 
         anchor_wall = 0.0

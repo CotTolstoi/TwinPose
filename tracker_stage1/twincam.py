@@ -96,7 +96,7 @@ def parse_twincam_url(url: str) -> tuple[str, int, dict[str, int | float | str]]
 
 
 def build_twincam_url(address: str, config: dict[str, Any]) -> str:
-    """URL for an address such as "192.168.1.5:8090" or "usb/SERIAL"; only settings that differ from the defaults."""
+    """URL for an address such as "192.0.2.5:8090" or "usb/SERIAL"; only settings that differ from the defaults."""
     options = {k: v for k, v in config.items() if k in DEFAULT_CONFIG and v != DEFAULT_CONFIG[k]}
     if int(config.get("fps", 30)) > 30 and "bitrate" in config:
         options["bitrate"] = config["bitrate"]  # its default depends on the frame rate

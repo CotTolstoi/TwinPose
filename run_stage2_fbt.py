@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 
 from tracker_stage1.calibration import (
@@ -25,7 +26,7 @@ from tracker_stage1.calibration import (
 )
 from tracker_stage1.capture import CameraStream
 from tracker_stage1.pose_estimator import POSE_MODES
-from tracker_stage1.twincam import is_twincam_url
+from tracker_stage1.twincam import is_twincam_url, parse_twincam_url
 from tracker_stage2.alignment import (
     TposeCalibrator,
     WorldAlignment,
@@ -62,6 +63,8 @@ from tracker_stage2.web_remote import (
     WebRemoteServer,
     try_openvr_recenter,
 )
+
+MAX_CALIBRATION_ERROR_PX = 10.0
 
 
 class _ExplicitPathAction(argparse.Action):
@@ -115,6 +118,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-hold-ms", type=float, default=150.0, help="Short occlusion hold duration in ms (default: 150.0)")
     parser.add_argument("--bone-length-tol", type=float, default=0.08, help="Kinematic bone-length constraint tolerance ratio; < 0 disables (default: 0.08)")
     parser.add_argument("--duration", type=float, default=0.0, help="Run duration in seconds; 0 = until quit (default: 0)")
+    parser.add_argument("--stop-file", type=Path, default=None, help="Finish cleanly (close the recording, write the summary) as soon as this file exists; used by the launcher's Stop button")
     parser.add_argument("--no-gui", action="store_true", help="Disable OpenCV diagnostic GUI")
     parser.add_argument("--dry-run", action="store_true", help="Build OSC bundles without transmitting UDP packets")
     parser.add_argument("--record-raw", type=Path, default=None, help="Record raw triangulated 3D keypoints to .npz")
@@ -340,6 +344,40 @@ def _read_cal_metadata(path: Path) -> dict[str, Any]:
     return dict(meta) if isinstance(meta, dict) else {}
 
 
+def _warn_high_calibration_error(cal_meta: dict[str, Any]) -> None:
+    error_px = cal_meta.get("reprojection_error_px")
+    if isinstance(error_px, (int, float)) and error_px > MAX_CALIBRATION_ERROR_PX:
+        print(
+            f"[cal] WARNING: the calibration has a reprojection error of {error_px:.1f} px "
+            f"(more than {MAX_CALIBRATION_ERROR_PX:g} px); 3D will be inaccurate, run Stereo Calibrate again",
+            file=sys.stderr,
+        )
+
+
+def _live_source_warnings(src_a: int | str, src_b: int | str, sync_mode: str) -> list[str]:
+    """Camera combinations that work, but not the way the settings suggest."""
+    if is_twincam_url(src_a) != is_twincam_url(src_b):
+        return [
+            "only one camera is TwinCam: its frames carry the capture time, the other camera's the arrival time, so "
+            "a delay measured before does not fit; run Delay / Sync Probe again for this pair"
+        ]
+    if is_twincam_url(src_a) and sync_mode == "fresh_a":
+        fps_a, fps_b = (parse_twincam_url(str(src))[2]["fps"] for src in (src_a, src_b))
+        if fps_b > fps_a:
+            return [
+                f"cam_b runs at {fps_b} FPS and cam_a at {fps_a}: tracking follows cam_a, so it stays at {fps_a} Hz; "
+                f"raise the FPS of cam_a instead"
+            ]
+    return []
+
+
+def _stop_requested(args: argparse.Namespace) -> bool:
+    if args.stop_file is None or not args.stop_file.exists():
+        return False
+    print("[stop] Stop requested.")
+    return True
+
+
 def run_replay(args: argparse.Namespace) -> int:
     """Offline replay pipeline from a recorded raw 3D .npz file."""
     replayer = RawStreamReplayer(args.replay_raw)
@@ -347,6 +385,7 @@ def run_replay(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Replay file is empty: {args.replay_raw}")
 
     cal_meta = _read_cal_metadata(args.calibration)
+    _warn_high_calibration_error(cal_meta)
     replay_cams = None
     if args.calibration.is_file():
         replay_cams = load_calibration(args.calibration)
@@ -431,6 +470,8 @@ def run_replay(args: argparse.Namespace) -> int:
 
     try:
         for frame in replayer:
+            if _stop_requested(args):
+                break
             t0 = time.perf_counter()
             osc.poll_input_pulses(now_s=frame.ts)
             unity_raw = alignment.cv_to_unity(frame.points_3d_cv_mm)
@@ -484,6 +525,8 @@ def run_replay(args: argparse.Namespace) -> int:
                     if args.head_align == "pulse" and not head_pulse_sent and "head" in poses:
                         osc.send_head_pulse(poses["head"])
                         head_pulse_sent = True
+            elif steamvr is not None:
+                steamvr.send_poses({}, ())  # otherwise paused trackers stay frozen in SteamVR
             if blender_sender is not None and blender_rig is not None:
                 blender_poses = blender_rig.synthesize(
                     filt.points_3d_m,
@@ -667,8 +710,12 @@ def run_live(args: argparse.Namespace) -> int:
         sync_delay_ms = 0.0 if exact_sync else float(args.cam_a_delay_ms)
         if exact_sync and video_reader is None:
             print("[sync] Exact capture timestamps (TwinCam): --cam-a-delay-ms is not used")
+        if video_reader is None:
+            for message in _live_source_warnings(src_a, src_b, args.sync_mode):
+                print(f"[sync] WARNING: {message}", file=sys.stderr)
         time_aligner = KeypointTimeAligner(min_score=args.min_score) if exact_sync else None
         cal_meta = _read_cal_metadata(cal_path)
+        _warn_high_calibration_error(cal_meta)
         cam_sep_mm = float(np.linalg.norm(cam_a.world_position - cam_b.world_position))
         cal_meta.setdefault("separation_mm", cam_sep_mm)
 
@@ -818,6 +865,7 @@ def run_live(args: argparse.Namespace) -> int:
             config=telemetry_cfg,
             sync_mode=args.sync_mode,
         )
+        telemetry.frame_age_from = "capture" if is_twincam_url(src_a) else "arrival"
 
         fresh_buf: FreshASyncBuffer | None = None
         legacy_buf: SyncBuffer | None = None
@@ -845,6 +893,7 @@ def run_live(args: argparse.Namespace) -> int:
         t_start = time.perf_counter()
         last_log_ts = t_start
         last_remote_telem_ts = 0.0
+        skipped_a_at_start = 0
         last_poses: dict[str, Any] | None = None
         while True:
             now = time.perf_counter()
@@ -867,6 +916,8 @@ def run_live(args: argparse.Namespace) -> int:
                     )
             if args.duration > 0.0 and (now - t_start) >= args.duration:
                 break
+            if _stop_requested(args):
+                break
 
             if pair_iter is not None:
                 try:
@@ -883,6 +934,11 @@ def run_live(args: argparse.Namespace) -> int:
             if pair is None:
                 telemetry.record_sync_miss()
                 continue
+
+            if fresh_buf is not None:
+                if telemetry.cam_a_frames_skipped is None:  # frames that waited for cam_b to open do not count
+                    skipped_a_at_start = fresh_buf.dropped_stale_a
+                telemetry.cam_a_frames_skipped = fresh_buf.dropped_stale_a - skipped_a_at_start
 
             if video_reader is not None:
                 pairs_read += 1
@@ -939,6 +995,8 @@ def run_live(args: argparse.Namespace) -> int:
             if new_align is not None:
                 alignment = new_align
                 alignment.save(align_path)
+                if video_recorder is not None:
+                    video_recorder.update_alignment(align_path)
                 skel_filter.set_bone_lengths(alignment.bone_lengths_m)
                 skel_filter.reset()
                 predictor.reset()
@@ -961,6 +1019,7 @@ def run_live(args: argparse.Namespace) -> int:
             osc_sent = False
             rejected_outliers = 0
             held_joints = 0
+            frame_age_ms: float | None = None
 
             if alignment is not None:
                 unity_raw = alignment.cv_to_unity(tri.points_3d)
@@ -997,7 +1056,8 @@ def run_live(args: argparse.Namespace) -> int:
                         osc,
                         telemetry,
                         ctrl_state.osc_enabled,
-                        frame_ts,
+                        # Releases are polled with the clock in live runs, and frame_ts can be 100 ms behind it.
+                        frame_ts if video_reader is not None else time.perf_counter(),
                         tracker_backend=args.tracker_backend,
                         osc_gestures_enabled=bool(args.osc_gestures),
                     )
@@ -1009,6 +1069,12 @@ def run_live(args: argparse.Namespace) -> int:
                         osc_sent = upsampler.submit(poses, active_ids, frame_ts)
                     else:
                         osc_sent = send_trackers(poses, active_ids)
+                elif steamvr is not None:
+                    if upsampler is not None:
+                        upsampler.reset()
+                    steamvr.send_poses({}, ())  # otherwise paused trackers stay frozen in SteamVR
+                if video_reader is None:
+                    frame_age_ms = (time.perf_counter() - frame_a.ts) * 1000.0
                 if blender_sender is not None and blender_rig is not None:
                     blender_poses = blender_rig.synthesize(
                         out_pts_m,
@@ -1040,6 +1106,7 @@ def run_live(args: argparse.Namespace) -> int:
                 osc_sent=osc_sent,
                 rejected_outliers=rejected_outliers,
                 held_joints=held_joints,
+                frame_age_ms=frame_age_ms,
             )
 
             stats = tracker.get_stats()
@@ -1069,6 +1136,7 @@ def run_live(args: argparse.Namespace) -> int:
                     }
                 )
 
+            age = f"{frame_age_ms:.0f} ms" if frame_age_ms is not None else "N/A"
             if viewer is not None:
                 action = viewer.render(
                     img_a_rot=img_a_rot,
@@ -1110,6 +1178,12 @@ def run_live(args: argparse.Namespace) -> int:
                 )
                 if action.quit_requested:
                     break
+                if video_reader is None and (now - last_log_ts) >= 0.5:
+                    last_log_ts = now
+                    cv2.setWindowTitle(
+                        viewer.WINDOW_NAME,
+                        f"{viewer.WINDOW_NAME} | frame age {age} | skipped cam_a frames {telemetry.cam_a_frames_skipped or 0}",
+                    )
                 if action.start_tpose:
                     calibrator.start(frame_ts)
                     print("[align] T-pose countdown started (3.0s)...")
@@ -1142,10 +1216,16 @@ def run_live(args: argparse.Namespace) -> int:
                 print(
                     f"[{tag}] {telemetry.latest_hz:4.1f} Hz | ROI={roi_pct:5.1f}% | "
                     f"infer=({infer_a_ms:4.1f},{pose_b.infer_ms:4.1f})ms | reproj={rep}"
+                    + (f" | age={age} | skipped_a={telemetry.cam_a_frames_skipped or 0}" if video_reader is None else "")
                 )
     except KeyboardInterrupt:
         print("\n[stop] Interrupted by user.")
     finally:
+        # First, so that the trackers do not hang frozen in SteamVR while a recording is being saved.
+        if upsampler is not None:
+            upsampler.close()
+        if steamvr is not None:
+            steamvr.close()
         if web_remote is not None:
             web_remote.stop()
         if viewer is not None:
@@ -1181,10 +1261,6 @@ def run_live(args: argparse.Namespace) -> int:
                 f"[replay-video] Read {pairs_read}/{video_replay_stats['pairs_total']} pairs "
                 f"in {replay_elapsed_s:.2f}s ({replay_fps:.1f} pairs/s, realtime={bool(args.replay_realtime)})"
             )
-        if upsampler is not None:
-            upsampler.close()
-        if steamvr is not None:
-            steamvr.close()
         if blender_sender is not None:
             blender_sender.close()
         if osc is not None:

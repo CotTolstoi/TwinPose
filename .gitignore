@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.venv-directml/
 stage1_out*/
 stage2_out*/
 cam_sync_out/
@@ -23,3 +24,4 @@ recordings/
 android/twincam/build/
 CLAUDE.local.md
 .claude/settings.local.json
+dist/

@@ -67,6 +67,9 @@ class Stage2Telemetry:
         self.dlt_ms: list[float] = []
         self.filter_rig_osc_ms: list[float] = []
         self.reproj_errors_px: list[float] = []
+        self.frame_age_ms: list[float] = []  # live only: cam_a frame timestamp -> poses sent
+        self.frame_age_from = "arrival"  # what that timestamp is: "capture" (TwinCam) or "arrival" on the PC
+        self.cam_a_frames_skipped: int | None = None
 
         self.sync_misses = 0
         self.cam_a_cache_hits = 0
@@ -117,6 +120,7 @@ class Stage2Telemetry:
         osc_sent: bool,
         rejected_outliers: int = 0,
         held_joints: int = 0,
+        frame_age_ms: float | None = None,
     ) -> None:
         self.total_frames_processed += 1
         if cam_a_cached:
@@ -133,6 +137,8 @@ class Stage2Telemetry:
         self.infer_b_ms.append(float(infer_b_ms))
         self.dlt_ms.append(float(dlt_ms))
         self.filter_rig_osc_ms.append(float(filter_rig_osc_ms))
+        if frame_age_ms is not None:
+            self.frame_age_ms.append(float(frame_age_ms))
 
         if len(self.frame_timestamps) >= 2:
             w0 = max(0, len(self.frame_timestamps) - 31)
@@ -264,6 +270,10 @@ class Stage2Telemetry:
                 "packets_dropped": self.osc_packets_dropped,
             },
         }
+        if self.frame_age_ms:
+            summary["frame_age_ms"] = {"measured_from": self.frame_age_from, **_summarize_ms(self.frame_age_ms)}
+        if self.cam_a_frames_skipped is not None:
+            summary["cam_a_frames_skipped"] = self.cam_a_frames_skipped
         if self.steamvr_totals is not None:
             summary["steamvr"] = dict(self.steamvr_totals)
         if self.video_recording is not None:

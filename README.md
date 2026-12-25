@@ -2,11 +2,10 @@
 
 **TwinPose** is a dual-camera optical Full-Body Tracking (FBT) pipeline for **SteamVR** and **Blender** built in Python. It triangulates 2D Halpe-26 body-and-foot keypoints from two synchronized cameras (Android smartphones via IP Webcam over Wi-Fi or USB webcams) into 3D tracker poses (3-point, 6-point, or 8-point) and outputs them to SteamVR through the SlimeVR OpenVR Named Pipe (`\\.\pipe\SlimeVRDriver`) or streams them live to Blender over UDP.
 
-> **Status: `v0.1.0-alpha` (Early Development)**
+> **Status: `v0.1.1` (Early Development)**
 > - Tested end-to-end through stereo calibration and Blender 3D preview (`--dry-run`).
 > - **Known alpha limitations:**
->   - **Windows + NVIDIA CUDA only** (`onnxruntime-gpu` + CUDA/cuDNN). AMD/Intel DirectML is not supported yet.
->   - **ROI foot-freeze bug when raising arms** (`tracker_stage2/roi_pose_tracker.py` patch is scheduled before the first live VR release).
+>   - **Windows + NVIDIA CUDA** (`onnxruntime-gpu` + CUDA/cuDNN). AMD/Intel through DirectML is experimental (`.\install.ps1 -DirectML`) and has not been tested on AMD or Intel hardware.
 >   - **Live SteamVR / VRChat stress test** (without `--dry-run`) is still pending.
 
 ## Demo
@@ -41,11 +40,11 @@
 ### 1. Install Dependencies & Launch TwinPose UI
 
 ```powershell
-pip install -r requirements.txt
-python twinpose_launcher.py
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\.venv\Scripts\python.exe twinpose_launcher.py
 ```
 
-Run launcher unit tests:
+Run launcher unit tests (Git checkout only, the release zip has no tests):
 
 ```powershell
 python -m pytest tests/test_twinpose_launcher.py -v
