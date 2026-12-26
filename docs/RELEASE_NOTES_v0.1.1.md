@@ -13,11 +13,21 @@ First public release: full-body tracking for SteamVR and Blender from two phones
 - **`light` mode** for weaker NVIDIA cards.
 - **Experimental DirectML** for AMD and Intel cards. It has not been tested on such cards yet.
 
+## Files
+
+| File | What it is |
+| :--- | :--- |
+| `TwinPose-0.1.1.zip` | The program for the PC |
+| `TwinCam.apk` | The camera app 0.2.1 for both phones, Android 8 or newer (the same file is in the zip) |
+| `calibration_board_A4.pdf` | The board for camera calibration: print it on A4 at 100% scale, one square must be 55 mm |
+| `TwinPose-0.1.1.zip.sha256` | Checksum of the zip |
+
 ## Install
 
 1. Download and unpack `TwinPose-0.1.1.zip`.
 2. In that folder run `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
-3. Start `.\.venv\Scripts\python.exe twinpose_launcher.py` and follow the [README](https://github.com/CotTolstoi/TwinPose#quick-start).
+3. Install `TwinCam.apk` on both phones. Android will ask you to allow apps from this source.
+4. Start `.\.venv\Scripts\python.exe twinpose_launcher.py` and follow the [README](https://github.com/CotTolstoi/TwinPose#quick-start).
 
 You need Windows 10 / 11, Python 3.12, an NVIDIA card and two Android phones or webcams.
 
@@ -26,5 +36,4 @@ You need Windows 10 / 11, Python 3.12, an NVIDIA card and two Android phones or 
 - Phones must be calibrated once, and again after a camera moves.
 - Fast kicks can still lag or drop out briefly.
 - The neural network weights are for non-commercial use only.
-
-`TwinPose-0.1.1.zip.sha256` holds the checksum of the zip.
+- For SteamVR you also need the [SlimeVR OpenVR driver](https://github.com/SlimeVR/SlimeVR-OpenVR-Driver).

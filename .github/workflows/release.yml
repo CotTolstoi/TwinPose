@@ -1,4 +1,4 @@
-# Push to main: builds and checks the zip. Push of a tag vX.Y.Z: also publishes it as a GitHub pre-release.
+# Push to main: builds and checks the zip; if this version is already published, updates its notes and adds missing files. Push of a tag vX.Y.Z: also publishes it as a GitHub pre-release.
 # The signing key stays on the author's PC, so the signed TwinCam.apk is committed and only copied here.
 name: Release
 
@@ -33,5 +33,25 @@ jobs:
         run: |
           $zip = "dist\TwinPose-$($env:TAG.TrimStart('v')).zip"
           if (-not (Test-Path -LiteralPath $zip)) { throw "Tag $env:TAG does not match APP_VERSION" }
-          gh release create $env:TAG $zip "$zip.sha256" --verify-tag --prerelease --title "TwinPose $env:TAG" --notes-file "docs\RELEASE_NOTES_$env:TAG.md"
+          gh release create $env:TAG $zip "$zip.sha256" android\twincam\TwinCam.apk docs\media\calibration_board_A4.pdf --verify-tag --prerelease --title "TwinPose $env:TAG" --notes-file "docs\RELEASE_NOTES_$env:TAG.md"
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+
+      - name: Update the notes and add missing files to the published release
+        if: github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v" + ((Get-Item dist\TwinPose-*.zip).BaseName -replace '^TwinPose-', '')
+          $released = @(gh release list --limit 100 --json tagName --jq '.[].tagName')
+          if ($LASTEXITCODE -ne 0) { throw "gh release list failed" }
+          if ($released -notcontains $tag) { Write-Host "$tag is not published yet"; exit 0 }
+          $present = @(gh release view $tag --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0) { throw "gh release view failed" }
+          # Published files are never replaced: people may already have them.
+          foreach ($file in "android\twincam\TwinCam.apk", "docs\media\calibration_board_A4.pdf") {
+            if ($present -contains (Split-Path $file -Leaf)) { continue }
+            gh release upload $tag $file
+            if ($LASTEXITCODE -ne 0) { throw "Upload of $file failed" }
+          }
+          gh release edit $tag --notes-file "docs\RELEASE_NOTES_$tag.md"
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }

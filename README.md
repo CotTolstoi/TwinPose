@@ -44,7 +44,7 @@ The second command opens TwinPose; use it every time. The first start downloads 
 
 ### 2. Set up the phones
 
-1. Copy `TwinCam.apk` from the zip to both phones and install it (or run `adb install -r TwinCam.apk` with USB debugging on).
+1. Download `TwinCam.apk` from [Releases](https://github.com/CotTolstoi/TwinPose/releases) on both phones (Android 8 or newer) and install it; it is also in the zip (or run `adb install -r TwinCam.apk` with USB debugging on).
 2. Open TwinCam on both phones and keep it on the screen. It shows the phone's address.
 3. In TwinPose click **TwinCam Control...**, connect both phones, set up the picture and save it as a profile.
 4. Click **Use TwinCam Profile**.
@@ -69,11 +69,7 @@ Anyone on the same network can open the picture while TwinCam is on the screen. 
 
 ### 3. Calibrate
 
-Make the calibration board and print it at 100% scale (275 × 165 mm on A4). Glue it to something flat. Check with a ruler that one square is 55 mm.
-
-```powershell
-python -c "import cv2; a=cv2.aruco; b=a.CharucoBoard((5,3),55,44,a.getPredefinedDictionary(a.DICT_4X4_250)); cv2.imwrite('board.png', b.generateImage((2750,1650)))"
-```
+Print the [calibration board](docs/media/calibration_board_A4.pdf) on A4 at 100% scale ("Actual size", not "Fit to page"). Glue it to something flat. Check with a ruler that one square is 55 mm.
 
 Then, in the **Calibration** section:
 
