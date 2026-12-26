@@ -2,9 +2,9 @@
 
 **Full-body tracking for SteamVR and Blender from two ordinary phones.** No trackers on your body: two cameras watch you, a neural network finds your joints in both pictures, and TwinPose turns them into 3D tracker poses for your hips and feet (3, 6 or 8 trackers).
 
-![TwinPose preview in Blender](docs/media/twinpose_demo.gif)
+![A mannequin repeats high knee raises and a deep squat tracked by two phones](docs/media/twinpose_demo.webp)
 
-*Live 3D preview in Blender: single-leg squats, tracked by two phones over Wi-Fi.*
+*Real movements recorded with two phones, tracked by TwinPose and rendered in Blender. The green dots are the three trackers sent to SteamVR by default: hips and feet.*
 
 > **Status: `v0.1.1`, early development.** Tracking, calibration, recording and the Blender preview have been tested with real phones. The SteamVR output has **not** been tested yet in a live SteamVR / VRChat session, so expect rough edges there.
 
