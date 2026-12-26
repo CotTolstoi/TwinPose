@@ -1,0 +1,37 @@
+# Push to main: builds and checks the zip. Push of a tag vX.Y.Z: also publishes it as a GitHub pre-release.
+# The signing key stays on the author's PC, so the signed TwinCam.apk is committed and only copied here.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and check the zip
+        run: |
+          New-Item android\twincam\build -ItemType Directory -Force | Out-Null
+          Copy-Item android\twincam\TwinCam.apk android\twincam\build\TwinCam.apk
+          .\build_release.ps1
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = "dist\TwinPose-$($env:TAG.TrimStart('v')).zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "Tag $env:TAG does not match APP_VERSION" }
+          gh release create $env:TAG $zip "$zip.sha256" --verify-tag --prerelease --title "TwinPose $env:TAG" --notes-file "docs\RELEASE_NOTES_$env:TAG.md"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
