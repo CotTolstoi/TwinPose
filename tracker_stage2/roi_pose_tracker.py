@@ -109,10 +109,12 @@ class RoiPoseTracker:
         lower_missing_frames: int = 3,
         height_shrink_ratio: float = 0.60,
         lower_redetect_cooldown: int = 15,
-        pose_tta: str = "full",
+        pose_tta: str | None = None,
     ) -> None:
         if mode not in POSE_MODES:
             raise ValueError(f"Unsupported pose mode {mode!r}; expected one of {POSE_MODES}")
+        if pose_tta is None:
+            pose_tta = "off" if mode == "light" else "full"
         if pose_tta not in POSE_TTA_MODES:
             raise ValueError(f"Unsupported pose TTA mode {pose_tta!r}; expected one of {POSE_TTA_MODES}")
         if roi_min_joints < 3:

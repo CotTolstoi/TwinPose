@@ -6,7 +6,7 @@
   - *Пакет 2 (завершено 2026-12-20):* реалізовано захист нижньої частини тіла (`13..16`), перевірку стискання висоти bbox, cooldown (`15` кадрів) і дефолт `redetect_interval = 45` у `tracker_stage2/roi_pose_tracker.py`, `run_stage2_fbt.py`, `twinpose_launcher.py` (+ юніт-тести `test_14`..`test_17` і тест у `tests/test_twinpose_launcher.py`). Наступний крок — контрольний 60-секундний тест у Blender.
   - *Пакет 3 (завершено 2026-12-24):* реалізовано запис синхронізованого двокамерного відео та детерміноване офлайн-відтворення (`tracker_stage2/video_session.py`, прапори `--record-video-dir` / `--replay-video-dir` / `--replay-realtime` у `run_stage2_fbt.py`, метадані `video_recording` / `video_replay` у `tracker_stage2/telemetry_stage2.py`, `Record Video Session` і `Replay Session Dir` + preflight у `twinpose_launcher.py`, `recordings/` у `.gitignore`, юніт-тести `test_18`..`test_20` і 3 тести лаунчера).
 - **`v0.1.2`:** підтримка AMD/Intel **DirectML** (`onnxruntime-directml`), скрипт пакування релізу `build_release.ps1` та попередження про високий `reproj > 10 px` на старті.
-- **`v0.1.3`:** оптимізація за записом рухів під слабкі ПК (профілювання RTX 3090 @ 30% TDP під CUDA та Ryzen 3 2200G під DirectML).
+- **`v0.1.3`:** оптимізація за записом рухів під слабкі ПК (профілювання RTX 3090 @ 30% TDP під CUDA та Ryzen 3 2200G під DirectML). Готово 2026-12-26: режим `--mode light`; лишилося перевірити його на справжній слабкій відеокарті з VRChat, рідше малювати прев'ю (`5–6 ms` CPU на пару) і вимкнути spinning ONNX Runtime на CPU.
 
 ## Пріоритетні наступні кроки (`v0.1.1` верифікація й тестування)
 1. **[DONE 2026-12-20] Виправити залипання ніг у `tracker_stage2/roi_pose_tracker.py` (Пакет 2):**

@@ -142,3 +142,17 @@ def test_directml_batch_session_must_stay_on_the_gpu() -> None:
     with mock.patch.dict(sys.modules, {"onnxruntime": _fake_ort([], session_providers=(CPU,))}):
         with pytest.raises(RuntimeError, match="batch size 8"):
             sessions.run(None, {"input": np.zeros((8, 3, 4, 4), dtype=np.float32)})
+
+
+@pytest.mark.parametrize("device", ["cuda", "cpu"])
+def test_light_mode_takes_only_the_detector_from_lightweight(device: str) -> None:
+    class Body:
+        MODE = {"lightweight": {"det": "tiny.zip", "det_input_size": (416, 416), "pose": "s.zip"}}
+
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    light = pe.init_body_with_feet(Body, mode="light", device=device).kwargs
+    assert (light["mode"], light["det"], light["det_input_size"]) == ("balanced", "tiny.zip", (416, 416))
+    assert "pose" not in light
+    assert "det" not in pe.init_body_with_feet(Body, mode="balanced", device=device).kwargs

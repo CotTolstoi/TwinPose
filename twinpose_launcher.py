@@ -68,7 +68,7 @@ CAMERA_SOURCE_TYPES: tuple[tuple[str, str], ...] = (
 DEFAULT_LOCAL_CAMERAS: list[tuple[int, str]] = [(i, f"Camera {i}") for i in range(8)]
 ROTATION_CHOICES: tuple[str, ...] = ("none", "90cw", "90ccw", "180")
 PROFILE_CHOICES: tuple[str, ...] = ("3pt", "6pt", "8pt")
-POSE_MODE_CHOICES: tuple[str, ...] = ("lightweight", "balanced", "performance")
+POSE_MODE_CHOICES: tuple[str, ...] = ("lightweight", "light", "balanced", "performance")
 SMOOTH_CHOICES: tuple[str, ...] = ("snappy", "balanced", "smooth")
 STEAMVR_MODES: tuple[str, ...] = (
     "audit",
@@ -793,6 +793,10 @@ class TwinPoseLauncher(QMainWindow):
 
         self._pose_mode_combo = QComboBox()
         self._pose_mode_combo.addItems(POSE_MODE_CHOICES)
+        self._pose_mode_combo.setToolTip(
+            "light: for weak NVIDIA GPUs, feet about 2-4 mm less accurate. "
+            "lightweight: least accurate, can mix up the legs."
+        )
 
         self._smooth_combo = QComboBox()
         self._smooth_combo.addItems(SMOOTH_CHOICES)

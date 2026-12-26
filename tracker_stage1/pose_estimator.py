@@ -22,7 +22,7 @@ _CUDA_PRELOADED = False
 NVIDIA_EXECUTION_PROVIDERS = ("CUDAExecutionProvider", "TensorrtExecutionProvider")
 DML_EXECUTION_PROVIDER = "DmlExecutionProvider"  # AMD / Intel GPUs through DirectX 12
 GPU_EXECUTION_PROVIDERS = (*NVIDIA_EXECUTION_PROVIDERS, DML_EXECUTION_PROVIDER)
-POSE_MODES = ("lightweight", "balanced", "performance")
+POSE_MODES = ("lightweight", "light", "balanced", "performance")  # light: the small detector with the balanced pose model
 
 
 def configure_cuda_dlls() -> None:
@@ -213,6 +213,10 @@ def init_body_with_feet(
 ) -> Any:
     """Instantiate rtmlib BodyWithFeet with user-friendly network/SSL download errors."""
     create = partial(_init_dml_model, body_cls) if device == "dml" else body_cls
+    if mode == "light":
+        small = body_cls.MODE["lightweight"]
+        create = partial(create, det=small["det"], det_input_size=small["det_input_size"])
+        mode = "balanced"
     try:
         return create(
             to_openpose=to_openpose,
