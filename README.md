@@ -2,7 +2,7 @@
 
 **Full-body tracking for SteamVR and Blender from two ordinary phones.** No trackers on your body: two cameras watch you, a neural network finds your joints in both pictures, and TwinPose turns them into 3D tracker poses for your hips and feet (3, 6 or 8 trackers).
 
-![A mannequin repeats high knee raises and a deep squat tracked by two phones](docs/media/twinpose_demo.webp)
+![A mannequin repeats high knee raises and a deep squat tracked by two phones](docs/media/demo.webp)
 
 *Real movements recorded with two phones, tracked by TwinPose and rendered in Blender.*
 

@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 # Only these committed files are shipped. Tests, developer notes and the author's calibration are left out on purpose.
 $shipped = @(
-    "LICENSE", "README.md", "STAGE2_README.md", "requirements*.txt", "gestures_config.json", "docs/media/twinpose_demo.webp", "docs/media/calibration_board_A4.pdf",
+    "LICENSE", "README.md", "STAGE2_README.md", "requirements*.txt", "gestures_config.json", "docs/media/demo.webp", "docs/media/calibration_board_A4.pdf",
     "install.ps1", "launch_vrchat_fbt.ps1", "steamvr_mode.ps1", "restore_steamvr.ps1",
     "twinpose_launcher.py", "twincam_control.py", "run_stage1_tracker.py", "run_stage2_fbt.py",
     "calibrate_stereo.py", "cam_sync_probe.py", "benchmark_stage2_replay.py",
