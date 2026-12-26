@@ -10,7 +10,7 @@ $shipped = @(
     "install.ps1", "launch_vrchat_fbt.ps1", "steamvr_mode.ps1", "restore_steamvr.ps1",
     "twinpose_launcher.py", "twincam_control.py", "run_stage1_tracker.py", "run_stage2_fbt.py",
     "calibrate_stereo.py", "cam_sync_probe.py", "benchmark_stage2_replay.py",
-    "tools/blender_fbt_viewer.py", "tools/replay_to_blender.py", "tracker_stage1/*.py", "tracker_stage2/*.py",
+    "tools/blender_fbt_viewer.py", "tools/replay_to_blender.py", "tools/session_report.py", "tools/steamvr_pipe_check.py", "tracker_stage1/*.py", "tracker_stage2/*.py",
     "android/twincam/README.md", "android/twincam/AndroidManifest.xml", "android/twincam/build.ps1", "android/twincam/res", "android/twincam/src"
 )
 $apk = Join-Path $PSScriptRoot "android\twincam\build\TwinCam.apk"
