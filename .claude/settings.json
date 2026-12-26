@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(py -m pytest:*)",
+      "Bash(py -m py_compile:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(git tag:*)",
+      "Bash(git add -A:*)",
+      "Bash(git reset --hard:*)",
+      "Edit(calibration.toml)",
+      "Write(calibration.toml)",
+      "Edit(tpose_alignment.json)",
+      "Write(tpose_alignment.json)",
+      "Edit(intrinsics.json)",
+      "Write(intrinsics.json)",
+      "Edit(twinpose_config.json)",
+      "Write(twinpose_config.json)"
+    ]
+  }
+}

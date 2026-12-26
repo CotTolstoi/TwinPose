@@ -1,113 +1,161 @@
 # TwinPose
 
-**TwinPose** is a dual-camera optical Full-Body Tracking (FBT) pipeline for **SteamVR** and **Blender** built in Python. It triangulates 2D Halpe-26 body-and-foot keypoints from two synchronized cameras (Android smartphones via IP Webcam over Wi-Fi or USB webcams) into 3D tracker poses (3-point, 6-point, or 8-point) and outputs them to SteamVR through the SlimeVR OpenVR Named Pipe (`\\.\pipe\SlimeVRDriver`) or streams them live to Blender over UDP.
+**Full-body tracking for SteamVR and Blender from two ordinary phones.** No trackers on your body: two cameras watch you, a neural network finds your joints in both pictures, and TwinPose turns them into 3D tracker poses for your hips and feet (3, 6 or 8 trackers).
 
-> **Status: `v0.1.0-alpha` (Early Development)**
-> - Tested end-to-end through stereo calibration and Blender 3D preview (`--dry-run`).
-> - **Known alpha limitations:**
->   - **Windows + NVIDIA CUDA only** (`onnxruntime-gpu` + CUDA/cuDNN). AMD/Intel DirectML is not supported yet.
->   - **ROI foot-freeze bug when raising arms** (`tracker_stage2/roi_pose_tracker.py` patch is scheduled before the first live VR release).
->   - **Live SteamVR / VRChat stress test** (without `--dry-run`) is still pending.
+![TwinPose preview in Blender](docs/media/twinpose_demo.gif)
 
-## Demo
+*Live 3D preview in Blender: single-leg squats, tracked by two phones over Wi-Fi.*
 
-![TwinPose Blender 3D Preview Demo](docs/media/twinpose_demo.gif)
-
-*Live 3D preview in Blender (`tools/blender_fbt_viewer.py`, `--dry-run`) showing optical leg raises, kicks, squats, and 360° turning from two synchronized Wi-Fi cameras.*
+> **Status: `v0.1.1`, early development.** Tracking, calibration, recording and the Blender preview have been tested with real phones. The SteamVR output has **not** been tested yet in a live SteamVR / VRChat session, so expect rough edges there.
 
 ## Features
 
-- **PySide6 Desktop Launcher (`twinpose_launcher.py`)**: Configure Cam A & Cam B sources independently as **`IP (URL)`** (manual stream URL) or **`Standard (List)`** (dropdown populated by **Scan Local Cameras**), run Mono / Delay / Stereo calibration, inspect preflight checks, launch the Blender 3D viewer, and start tracking to SteamVR or Blender from a single window.
-- **Two-Step Stereo Calibration (`calibrate_stereo.py`)**: ChArUco mono intrinsics (`intrinsics.json`) + `CALIB_FIX_INTRINSIC` stereo extrinsics (`calibration.toml`).
-- **Camera Sync & Latency Probe (`cam_sync_probe.py`)**: Measures per-camera FPS, jitter, and relative `Cam B − Cam A` delay offset (`--cam-a-delay-ms`).
-- **Real-Time 3D Tracking Pipeline (`run_stage2_fbt.py`)**:
-  - Skeleton-guided ROI tracking (`YOLOX-m` + `RTMPose-m Halpe-26` via `rtmlib` / ONNX Runtime CUDA).
-  - DLT triangulation, One Euro smoothing, kinematic bone-length invariants, ankle-swap guard, and short occlusion hold.
-  - Native SteamVR output via `\\.\pipe\SlimeVRDriver` (`3pt`, `6pt`, `8pt`), optional VRChat OSC macro-gestures, and live Blender UDP preview (`127.0.0.1:9870`).
+- **Two phones or two webcams.** Use the bundled Android app **TwinCam** (recommended), [IP Webcam](https://play.google.com/store/apps/details?id=com.pas.webcam), or USB webcams.
+- **TwinCam:** H.264 video over Wi-Fi or USB, manual exposure, ISO, focus and zoom, up to 120 or 240 FPS on phones that support it. Every frame carries its capture time, so you do not have to measure the delay between the phones.
+- **One window for everything:** calibration, camera settings, start checks, tracking, recording and the Blender viewer.
+- **Steady legs:** bone lengths, left/right swap protection, and recovery of a foot that only one camera sees.
+- **Outputs:** SteamVR (through the SlimeVR driver), Blender, and VRChat OSC with hand gestures.
+- **Record once, replay any time:** save both videos, run the tracker on them again, and rate or compare recordings.
+- **`light` mode** for weaker NVIDIA cards.
 
 ## Requirements
 
-- **OS:** Windows 10 / 11 (64-bit)
-- **Python:** 3.12
-- **GPU:** NVIDIA GPU with CUDA / cuDNN runtime compatible with `onnxruntime-gpu`
-- **Cameras:** Two Android smartphones running [IP Webcam](https://play.google.com/store/apps/details?id=com.pas.webcam) (1280×720 MJPEG over Wi-Fi) or two USB webcams
-- **Python packages:** listed in `requirements.txt` (`PySide6`, `numpy`, `opencv-contrib-python`, `onnxruntime-gpu`, `rtmlib`, plus `pytest` for tests)
-- **Optional:**
-  - **SteamVR** + **SlimeVR-OpenVR-Driver** (`\\.\pipe\SlimeVRDriver`) for VR tracker output
-  - **Blender 3.6 – 5.x** for the real-time 3D preview (`tools/blender_fbt_viewer.py`)
+| | |
+| :--- | :--- |
+| System | Windows 10 / 11 (64-bit), Python 3.12 |
+| Graphics card | NVIDIA with an up-to-date driver. AMD and Intel are [experimental](#amd-and-intel-graphics-cards-experimental) |
+| Cameras | Two Android phones or two USB webcams, on tripods or shelves |
+| For SteamVR | [SlimeVR OpenVR driver](https://github.com/SlimeVR/SlimeVR-OpenVR-Driver) |
+| For the preview | Blender 3.6 – 5.x (optional) |
+| For calibration | One printed A4 page |
 
-## Quick Start
+## Quick start
 
-### 1. Install Dependencies & Launch TwinPose UI
+### 1. Install
 
-```powershell
-pip install -r requirements.txt
-python twinpose_launcher.py
-```
-
-Run launcher unit tests:
+Download `TwinPose-0.1.1.zip` from [Releases](https://github.com/CotTolstoi/TwinPose/releases), unpack it, open PowerShell in that folder and run:
 
 ```powershell
-python -m pytest tests/test_twinpose_launcher.py -v
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\.venv\Scripts\python.exe twinpose_launcher.py
 ```
 
-The launcher saves your camera URLs, delay offset, Blender path, and tracking options locally in `twinpose_config.json` (git-ignored).
+The second command opens TwinPose; use it every time. The first start downloads the neural networks. In the commands below, `python` means `.\.venv\Scripts\python.exe`.
 
-### 2. Camera Setup (Android IP Webcam)
+### 2. Set up the phones
 
-For stable triangulation, lock sensor settings on both phones in IP Webcam:
-- Resolution: `1280x720`, FPS: `30`
-- Manual exposure & ISO, manual/fixed focus (disable autofocus)
-- Keep MJPEG quality at `50%–65%` (going lower hurts RTMPose keypoint accuracy without removing Wi-Fi jitter)
-- Place cameras at ~35°–45° convergence angle covering head-to-feet
+1. Copy `TwinCam.apk` from the zip to both phones and install it (or run `adb install -r TwinCam.apk` with USB debugging on).
+2. Open TwinCam on both phones and keep it on the screen. It shows the phone's address.
+3. In TwinPose click **TwinCam Control...**, connect both phones, set up the picture and save it as a profile.
+4. Click **Use TwinCam Profile**.
 
-### 3. Calibration Workflow
+Good settings to start with:
 
-Run the steps in order from the **Calibration** section of the launcher (or via CLI):
+- **1280×960 at 30 FPS.** It shows more of the room above and below you than 1280×720.
+- **Exposure 10 ms**, or shorter if you have bright light. Long exposure smears fast legs.
+- **The lowest ISO that still gives a bright picture**, with focus and white balance locked. A lamp helps more than any setting.
+- Both cameras must see you from head to feet, from directions about 35–45° apart.
 
-1. **Mono Calibration (Cam A & Cam B)** — captures ChArUco board views and writes `intrinsics.json`:
-   ```powershell
-   python calibrate_stereo.py mono --cam a --source http://<PHONE_A_IP>:8080/video
-   python calibrate_stereo.py mono --cam b --source http://<PHONE_B_IP>:8080/video
-   ```
-   For USB webcams, pass the device index instead (e.g. `--source 0`, `--source 1`).
-2. **Delay / Sync Probe** — measures relative camera delay and saves `cam_sync_out/sync_report.json`:
-   ```powershell
-   python cam_sync_probe.py --cam-a http://<PHONE_A_IP>:8080/video --cam-b http://<PHONE_B_IP>:8080/video
-   ```
-   Click **Load Measured Delay** in the launcher to populate `Cam A Delay (ms)`.
-3. **Stereo Calibration** — computes camera baseline and extrinsics into `calibration.toml`:
-   ```powershell
-   python calibrate_stereo.py stereo --cam0 http://<PHONE_A_IP>:8080/video --cam1 http://<PHONE_B_IP>:8080/video --cam-a-delay-ms 8.0 --min-common-corners 4 --max-sync-err-ms 50.0
-   ```
-4. **T-Pose Alignment** — once tracking starts, stand in a neutral T-pose and press **`F1`** (with `--safe-hotkeys`) or **`T`** in the preview window to save `tpose_alignment.json`.
+Anyone on the same network can open the picture while TwinCam is on the screen. Use it only on a network you trust.
 
-## Output Targets
+<details>
+<summary>Using IP Webcam or USB webcams instead</summary>
 
-### Blender 3D Preview (Dry-Run)
+- **IP Webcam:** 1280×720, 30 FPS, manual exposure, ISO and focus, MJPEG quality 50–65%. The address is `http://<PHONE_IP>:8080/video`.
+- **USB webcams:** choose **Standard (List)** and click **Scan Local Cameras**.
+- These cameras do not report capture times. After mono calibration run **Delay / Sync Probe**, then click **Load Measured Delay**.
 
-1. In TwinPose Launcher, set your `blender.exe` path (if not in `PATH`) and click **Launch Blender Viewer** (runs `blender --python tools/blender_fbt_viewer.py` listening on UDP `127.0.0.1:9870`).
-2. Select **Blender Preview (Dry-Run)** as the Output Target and click **Start Tracking**.
+</details>
 
-### SteamVR (SlimeVR Pipe)
+### 3. Calibrate
 
-1. Ensure `driver_slimevr` is enabled in SteamVR (you can audit or switch modes via the **SteamVR Helper** dropdown in the launcher or `powershell -ExecutionPolicy Bypass -File .\steamvr_mode.ps1 -Mode audit`).
-2. Start SteamVR and confirm the **SlimeVR Pipe** preflight indicator turns green (`Active`).
-3. Select **SteamVR (SlimeVR Pipe)** (or **SteamVR + Blender Preview**) and click **Start Tracking**.
+Make the calibration board and print it at 100% scale (275 × 165 mm on A4). Glue it to something flat. Check with a ruler that one square is 55 mm.
 
-For detailed SteamVR mode switching, VRChat OSC setup, macro-gestures, and hotkeys, see [`STAGE2_README.md`](STAGE2_README.md).
+```powershell
+python -c "import cv2; a=cv2.aruco; b=a.CharucoBoard((5,3),55,44,a.getPredefinedDictionary(a.DICT_4X4_250)); cv2.imwrite('board.png', b.generateImage((2750,1650)))"
+```
 
-## Project Structure
+Then, in the **Calibration** section:
 
-- `twinpose_launcher.py` — PySide6 desktop launcher
-- `run_stage2_fbt.py` — Main Stage 2 stereo FBT runtime
-- `calibrate_stereo.py` — ChArUco mono + stereo calibration CLI
-- `cam_sync_probe.py` — Camera discovery, FPS/jitter diagnostics, and flash-based sync probe
-- `tracker_stage1/` — Camera capture, calibration loaders, and base pose estimation
-- `tracker_stage2/` — ROI pose tracker, DLT triangulation, kinematic filtering, SteamVR/OSC output, gestures
-- `tools/blender_fbt_viewer.py` — Standalone real-time 3D viewer for Blender 3.6–5.x
-- `steamvr_mode.ps1` / `launch_vrchat_fbt.ps1` — Windows SteamVR driver switcher & preflight scripts
+1. **Mono Calibrate Cam A** and **Mono Calibrate Cam B**: show the board to one camera at a time, 0.4–1.2 m away and tilted in different directions.
+2. **Stereo Calibrate**: put the cameras in their final places and show the board to both at once.
+3. **T-pose**: start tracking, press **T** in the preview window (**F1** with *Safe Hotkeys*) and stand in a T-pose until the countdown ends.
 
-## Model & Licensing Notice
+If a camera moves, repeat steps 2 and 3. Changing between 30 FPS and faster modes also needs a new calibration, because phones often crop the picture differently there.
 
-TwinPose currently uses `YOLOX-m` and `RTMPose-m (body7-halpe26)` via `rtmlib`. Note that Halpe-26 / RTMPose pretrained weights carry **non-commercial** dataset/model license restrictions. For any commercial distribution, these weights must be replaced with commercially licensed pose models.
+### 4. Track
+
+**Blender:** click **Launch Blender Viewer**, choose **Blender Preview (Dry-Run)** and click **Start Tracking**.
+
+**SteamVR:** install the SlimeVR OpenVR driver, start SteamVR and wait until **SlimeVR Pipe** turns green. Choose **SteamVR (SlimeVR Pipe)** and click **Start Tracking**. To check SteamVR without any cameras, run `python tools/steamvr_pipe_check.py`: it moves three trackers.
+
+VRChat OSC, gestures and hotkeys are described in [`STAGE2_README.md`](STAGE2_README.md) (in Ukrainian).
+
+## Record and compare
+
+Tick **Record Video Session** before you start. To run the tracker on a recording and watch it in Blender:
+
+```powershell
+python run_stage2_fbt.py --replay-video-dir recordings/<SESSION> --replay-realtime --dry-run --blender-preview
+```
+
+To rate a recording, or compare two:
+
+```powershell
+python tools/session_report.py recordings/<SESSION>
+python tools/session_report.py recordings/<FIRST> recordings/<SECOND>
+```
+
+The report finds cut-off feet, dark pictures and a calibration that no longer fits. To compare, record the same exercises both times, at least 40 seconds each.
+
+## Performance
+
+Measured on an RTX 3090. The delay is only what the PC adds; phone and network delay come on top. It was measured with a recorded person sent by two simulated phones.
+
+| Cameras | Poses per second | Delay added by the PC |
+| :--- | :--- | :--- |
+| 30 + 30 FPS | 29.5 | 24 ms |
+| 60 + 60 FPS | 54 | 37 ms |
+| 120 + 30 FPS | 55 | 29 ms |
+
+| Mode | Time per pair of pictures | Video memory |
+| :--- | :--- | :--- |
+| `balanced` (default) | 13.7 ms | 778 MB |
+| `light` | 8.2 ms | 458 MB |
+
+`light` is a little less accurate and lets the feet tremble more. It has not been tested on a weak card yet.
+
+## Known limits
+
+- Fast kicks are the hardest part: feet can lag or drop out briefly, above all when they leave one camera's picture.
+- One person at a time.
+- `steamvr_mode.ps1` and the **SteamVR Helper** need backup folders from the author's PC. On other PCs use them only for `audit`.
+- Running without a graphics card works (**Allow CPU**) but is too slow for live tracking.
+
+### AMD and Intel graphics cards (experimental)
+
+`.\install.ps1 -DirectML` creates a separate environment in `.venv-directml`. It has only been run on an NVIDIA card so far, so reports from AMD and Intel owners are welcome.
+
+## For developers
+
+```powershell
+git clone https://github.com/CotTolstoi/TwinPose.git
+cd TwinPose
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+.\.venv\Scripts\python.exe -m pytest
+```
+
+| Path | What it is |
+| :--- | :--- |
+| `twinpose_launcher.py` | Main window |
+| `twincam_control.py` | Camera settings for phones with TwinCam |
+| `run_stage2_fbt.py` | The tracker |
+| `calibrate_stereo.py`, `cam_sync_probe.py` | Calibration and delay measurement |
+| `tracker_stage1/`, `tracker_stage2/` | Cameras; pose, 3D, filter and outputs |
+| `tools/` | Blender viewer, session report, SteamVR check |
+| `android/twincam/` | TwinCam source code and [its README](android/twincam/README.md) |
+| `build_release.ps1` | Builds the release zip and stops if it finds private data |
+
+## License
+
+The code is under the [MIT license](LICENSE). The neural networks (`YOLOX-m` and `RTMPose-m` with Halpe-26) are downloaded separately. Their weights carry **non-commercial** restrictions, so a commercial product needs other models.

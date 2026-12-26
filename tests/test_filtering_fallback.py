@@ -16,6 +16,7 @@ from tracker_stage2.filtering import (
     build_unity_ray,
     extract_single_view_rays,
     intersect_ray_sphere,
+    solve_ray_depth,
 )
 
 
@@ -175,6 +176,71 @@ def test_calibrated_ray_sphere_recovery_and_jump_gate_fallback() -> None:
     assert res_jump.ray_sphere_joints == 0
     assert res_jump.valid[15]  # safely held via parent-relative hold
     assert res_jump.held_joints >= 1
+
+
+def test_solve_ray_depth_exact_and_stable_near_tangent() -> None:
+    parent = np.array([0.0, 0.50, 0.0], dtype=np.float64)
+    origin = np.array([0.0, 0.50, 3.0], dtype=np.float64)
+
+    # A well-conditioned ray recovers a joint whose prediction is off along the ray.
+    joint = parent + 0.35 * np.array([0.0, -math.sin(0.5), math.cos(0.5)])
+    ray = (joint - origin) / np.linalg.norm(joint - origin)
+    found = solve_ray_depth(origin, ray, parent, 0.35, joint - 0.03 * ray, pred_sigma_m=0.3)
+    assert found is not None
+    assert float(np.linalg.norm(found - joint)) < 0.003
+
+    # A bone seen side-on with a 10 mm lateral error: the exact intersection jumps in depth, the solver does not.
+    joint = parent + np.array([0.0, -0.35, 0.0])
+    ray = joint + np.array([0.0, 0.010, 0.0]) - origin
+    ray /= np.linalg.norm(ray)
+    sphere = intersect_ray_sphere(origin, ray, parent, 0.35, prev_pos=joint)
+    found = solve_ray_depth(origin, ray, parent, 0.35, joint, pred_sigma_m=0.05)
+    assert sphere is not None and found is not None
+    assert float(np.linalg.norm(sphere - joint)) > 0.05
+    assert float(np.linalg.norm(found - joint)) < 0.02
+
+    # Behind the camera is rejected.
+    assert solve_ray_depth(origin, -ray, parent, 0.35, joint, pred_sigma_m=0.05) is None
+
+
+def test_foot_points_follow_one_camera_through_a_long_occlusion() -> None:
+    origin = np.array([0.0, 1.0, 3.0], dtype=np.float64)
+    feet = {20: np.array([0.02, -0.08, 0.16]), 24: np.array([0.0, -0.07, -0.05])}
+    flt = SkeletonFilter(bone_lengths_m={"left_femur": 0.41, "left_tibia": 0.40}, max_hold_ms=150.0)
+    pts = _base_skeleton()
+    val = np.zeros(26, dtype=bool)
+    val[[*range(17), 20, 24]] = True
+    t = 0.0
+    for step in range(45):
+        pts[15] = [-0.11, 0.14, 0.004 * step]
+        for j, offset in feet.items():
+            pts[j] = pts[15] + offset
+        rays = None
+        if step >= 20:
+            val[[20, 24]] = False
+            rays = {j: (origin, (pts[j] - origin) / np.linalg.norm(pts[j] - origin)) for j in feet}
+        res = flt.update(np.where(val[:, None], pts, np.nan), val, t, single_view_rays=rays)
+        t += 1.0 / 30.0
+    assert res.ray_sphere_joints == 2
+    for j in feet:
+        assert res.valid[j]
+        assert float(np.linalg.norm(res.points_3d_m[j] - pts[j])) < 0.03
+
+
+def test_hold_coasts_then_stops() -> None:
+    flt = SkeletonFilter(bone_lengths_m={"left_femur": 0.41, "left_tibia": 0.40}, max_hold_ms=300.0)
+    pts = _base_skeleton()
+    val = np.ones(26, dtype=bool)
+    step_z = 0.04
+    for i in range(10):
+        pts[15, 2] = step_z * (i - 9)
+        last = flt.update(pts, val, i / 30.0).points_3d_m[15].copy()
+    val[15] = False
+    held = [flt.update(pts, val, i / 30.0).points_3d_m[15].copy() for i in range(10, 18)]
+    travel = [float(p[2] - last[2]) for p in held]
+    assert 0.25 * step_z < travel[0] < step_z
+    assert travel[-1] < 1.25 * step_z
+    assert travel[-1] - travel[-2] < 0.002
 
 
 def test_torso_antiswap_and_width_gate_immune_to_360_spin() -> None:

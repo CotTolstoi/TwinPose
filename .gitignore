@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.venv-directml/
 stage1_out*/
 stage2_out*/
 cam_sync_out/
@@ -12,9 +13,15 @@ steamvr_backup/
 vr_emulator_staging/
 capamo0_2/
 twinpose_config.json
+twincam_profiles.json
 *.bak
 calibration_backup_*.toml
 *.onnx
 *.mp4
 *.avi
 *.mkv
+recordings/
+android/twincam/build/
+CLAUDE.local.md
+.claude/settings.local.json
+dist/

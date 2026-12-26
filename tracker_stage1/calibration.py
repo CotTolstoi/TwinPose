@@ -5,13 +5,15 @@ from __future__ import annotations
 import math
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+
+from .twincam import is_twincam_url, parse_twincam_url
 
 ROTATION_MODES: tuple[str, ...] = ("none", "cw90", "ccw90", "180")
 ROTATION_CYCLE: tuple[str, ...] = ("cw90", "ccw90", "180", "none")
@@ -130,7 +132,7 @@ def is_stream_url(source: int | str) -> bool:
 
 
 def parse_camera_source(value: int | str) -> int | str:
-    """Parse a CLI/config camera source as a non-negative device index or http(s)/rtsp(s) URL."""
+    """Parse a CLI/config camera source as a non-negative device index or http(s)/rtsp(s)/twincam URL."""
     if isinstance(value, int) and not isinstance(value, bool):
         if value < 0:
             raise ValueError(f"Camera index must be >= 0, got {value}.")
@@ -144,8 +146,11 @@ def parse_camera_source(value: int | str) -> int | str:
         lowered = s.lower()
         if lowered.startswith(("http://", "https://", "rtsp://", "rtsps://")):
             return s
+        if is_twincam_url(s):
+            parse_twincam_url(s)  # reports bad options before any camera is opened
+            return s
         raise ValueError(
-            f"Unsupported camera source {value!r}: expected non-negative integer index or http(s)/rtsp(s) URL."
+            f"Unsupported camera source {value!r}: expected non-negative integer index or http(s)/rtsp(s)/twincam URL."
         )
     raise ValueError(f"Unsupported camera source type: {type(value).__name__}")
 
@@ -229,6 +234,79 @@ def load_calibration(path: str | Path) -> list[CameraCalibration]:
             f"Expected at least 2 cameras in {cal_path}, found {len(cameras)}."
         )
     return cameras
+
+
+def calibration_for_source(cam: CameraCalibration, source: int | str | None) -> CameraCalibration:
+    """Convert a calibration made with TwinCam to the frame size and zoom that another TwinCam source asks for.
+
+    TwinCam sizes show the same part of a 4:3 sensor: 4:3 sizes all of it, 16:9 sizes its full width with the top and
+    bottom cut off, and zoom crops around the centre. Each of them is therefore a uniform scale around the frame
+    centre. Distortion works on normalized coordinates and the camera pose is metric, so only K and the size change.
+    Rates above 30 FPS use another sensor mode with its own crop (measured: 1% wider on a Redmi Note 8 2021, 9% on a
+    OnePlus 10 Pro), so nothing is converted between them and 30 FPS.
+
+    Raises ValueError when both sources are TwinCam but the relation between their pictures is not known. Any other
+    source is returned as it is, and opening the stream then refuses a different size.
+    """
+    if not is_twincam_url(source):
+        return cam
+    want = parse_twincam_url(str(source))[2]
+    want_size = (int(want["width"]), int(want["height"]))
+    if not is_twincam_url(cam.source):
+        if want["zoom"] > 1.0:
+            raise ValueError(
+                f"Camera '{cam.name}': the source asks for zoom {want['zoom']:g}, but the calibration was not made with "
+                f"TwinCam and does not say which zoom it is for. Calibrate again or use zoom=1."
+            )
+        return cam
+
+    made = parse_twincam_url(str(cam.source))[2]
+    if made["camera_id"] != want["camera_id"]:
+        raise ValueError(
+            f"Camera '{cam.name}': calibrated with camera_id={made['camera_id']}, but the source asks for "
+            f"camera_id={want['camera_id']}. That is another lens and needs its own calibration."
+        )
+    size = (cam.width, cam.height)
+    made_zoom, want_zoom = (max(1.0, float(c["zoom"])) for c in (made, want))  # the phone does not go below 1
+    # Without zoom there is nothing to shift, whatever pan says.
+    made_crop, want_crop = (
+        (z, c["pan_x"], c["pan_y"]) if z > 1.0 else (z, 0.0, 0.0) for z, c in ((made_zoom, made), (want_zoom, want))
+    )
+    if made_crop != want_crop and any(made_crop[1:] + want_crop[1:]):
+        raise ValueError(
+            f"Camera '{cam.name}': zoom or shift differs from the calibration, and phones do not agree on what "
+            f"pan_x / pan_y do. Calibrate again or remove the shift."
+        )
+    made_fast, want_fast = (float(c["fps"]) > 30.0 for c in (made, want))
+    if made_fast != want_fast or (made_fast and size[0] * want_size[1] != size[1] * want_size[0]):
+        raise ValueError(
+            f"Camera '{cam.name}': calibrated at {size[0]}x{size[1]} {made['fps']:g} FPS, but the source asks for "
+            f"{want_size[0]}x{want_size[1]} {want['fps']:g} FPS. Phones show a different part of the scene above 30 FPS, "
+            f"so calibrate again in the mode you want to use."
+        )
+    if size == want_size and made_zoom == want_zoom:
+        return cam
+    if size != want_size:
+        for w, h in (size, want_size):
+            if w * 3 != h * 4 and w * 9 != h * 16:
+                raise ValueError(
+                    f"Camera '{cam.name}': cannot convert the calibration from {size[0]}x{size[1]} to "
+                    f"{want_size[0]}x{want_size[1]}, because {w}x{h} is neither 4:3 nor 16:9. Calibrate at this size."
+                )
+
+    scale = want_size[0] / size[0] * want_zoom / made_zoom
+    K = cam.K.copy()
+    K[:2, :2] *= scale
+    # Pixel (0, 0) is the centre of the first pixel, so a frame's centre is at (size - 1) / 2.
+    for axis in (0, 1):
+        K[axis, 2] = (cam.K[axis, 2] - (size[axis] - 1) / 2) * scale + (want_size[axis] - 1) / 2
+    print(
+        f"[cal] '{cam.name}': calibration converted from {size[0]}x{size[1]} zoom {made_zoom:g} to "
+        f"{want_size[0]}x{want_size[1]} zoom {want_zoom:g}: "
+        f"fx {cam.K[0, 0]:.1f} -> {K[0, 0]:.1f}, cx {cam.K[0, 2]:.1f} -> {K[0, 2]:.1f}, "
+        f"cy {cam.K[1, 2]:.1f} -> {K[1, 2]:.1f}"
+    )
+    return replace(cam, width=want_size[0], height=want_size[1], K=K, source=source)
 
 
 def validate_intrinsics_sanity(

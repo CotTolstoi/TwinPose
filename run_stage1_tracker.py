@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from tracker_stage1.calibration import (
@@ -20,7 +21,11 @@ from tracker_stage1.calibration import (
 from tracker_stage1.capture import CameraStream, SyncBuffer
 from tracker_stage1.pose_estimator import POSE_MODES, Halpe26PoseEstimator, Pose2DResult
 from tracker_stage1.telemetry import Stage1Telemetry
+from tracker_stage1.twincam import is_twincam_url
 from tracker_stage1.viewer import Stage1Viewer
+from tracker_stage2.sync_engine import FreshASyncBuffer
+
+NO_PAIR_HINT_S = 2.0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -106,6 +111,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _show_no_pair_hint(hint: str) -> int:
+    """Show the hint in the viewer window and return the pressed key."""
+    canvas = np.full((120, 960, 3), 18, dtype=np.uint8)
+    cv2.putText(canvas, hint, (12, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (90, 120, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, "[ / ] delay +/-5ms | q / ESC quit", (12, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (215, 215, 215), 1)
+    cv2.imshow(Stage1Viewer.WINDOW_NAME, canvas)
+    return cv2.waitKey(1) & 0xFF
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
@@ -130,12 +144,18 @@ def main(argv: list[str] | None = None) -> int:
     dummy_a = np.zeros((cam_a.height, cam_a.width, 3), dtype=np.uint8)
     _ = estimator.infer(rotate_image(dummy_a, args.cam_a_rotate), camera_key="warmup")
 
+    # TwinCam frames carry true capture times in one clock, so there is no delay left to compensate. They can arrive in
+    # any order, and only the fresh buffer waits for the later camera.
+    exact_sync = is_twincam_url(cam_a.effective_source) and is_twincam_url(cam_b.effective_source)
     sync_buffer = SyncBuffer(maxlen=45)
+    fresh_buf = FreshASyncBuffer(exact_timestamps=True) if exact_sync else None
     stream_a: CameraStream | None = None
     stream_b: CameraStream | None = None
     viewer: Stage1Viewer | None = None
 
-    delay_ms = float(args.cam_a_delay_ms)
+    delay_ms = 0.0 if exact_sync else float(args.cam_a_delay_ms)
+    if exact_sync:
+        print("[sync] Exact capture timestamps (TwinCam): --cam-a-delay-ms is not used")
     cam_a_rot = str(args.cam_a_rotate)
     cam_b_rot = str(args.cam_b_rotate)
 
@@ -157,8 +177,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        stream_a = CameraStream(cam_a, target_fps=30, buffer_size=45, on_frame_buffer=sync_buffer)
-        stream_b = CameraStream(cam_b, target_fps=60, buffer_size=4, on_frame_buffer=None)
+        stream_a = CameraStream(cam_a, target_fps=30, buffer_size=45, on_frame_buffer=fresh_buf or sync_buffer)
+        sink_b = fresh_buf.make_b_sink() if fresh_buf else None
+        stream_b = CameraStream(cam_b, target_fps=60, buffer_size=4, on_frame_buffer=sink_b)
         print(
             f"[cap] Opened Cam A ({cam_a.width}x{cam_a.height} @ {stream_a.reported_fps:.1f} fps) "
             f"and Cam B ({cam_b.width}x{cam_b.height} @ {stream_b.reported_fps:.1f} fps)"
@@ -174,26 +195,39 @@ def main(argv: list[str] | None = None) -> int:
 
         t_start = time.perf_counter()
         last_log_ts = t_start
+        last_pair_ts = t_start
+        hint_printed = False
 
         while True:
             now = time.perf_counter()
             if args.duration > 0.0 and (now - t_start) >= args.duration:
                 break
 
-            frame_b = stream_b.wait_latest(timeout_s=0.05)
-            if frame_b is None:
-                continue
+            if fresh_buf is not None:
+                pair = fresh_buf.pop_pair(delay_ms=delay_ms, max_sync_err_ms=args.max_sync_err_ms, timeout_s=0.05)
+            else:
+                frame_b = stream_b.wait_latest(timeout_s=0.05)
+                pair = sync_buffer.match(frame_b, delay_ms=delay_ms, max_sync_err_ms=args.max_sync_err_ms)
 
-            pair = sync_buffer.match(
-                frame_b,
-                delay_ms=delay_ms,
-                max_sync_err_ms=args.max_sync_err_ms,
-            )
             if pair is None:
-                telemetry.record_sync_miss()
+                if fresh_buf is not None or frame_b is not None:
+                    telemetry.record_sync_miss()
+                if now - last_pair_ts >= NO_PAIR_HINT_S:
+                    hint = "No synchronized pairs. Check both cameras" + ("." if exact_sync else " and the delay.")
+                    if not hint_printed:
+                        print(f"[sync] {hint}")
+                        hint_printed = True
+                    key = _show_no_pair_hint(hint) if viewer is not None else 0xFF
+                    if key in (ord("q"), ord("Q"), 27):
+                        break
+                    if key in (ord("["), ord("]")):
+                        delay_ms += 5.0 if key == ord("]") else -5.0
+                        print(f"[sync] cam_a_delay_ms -> {delay_ms:.1f} ms")
                 continue
 
-            frame_a = pair.frame_a
+            last_pair_ts = now
+            hint_printed = False
+            frame_a, frame_b = pair.frame_a, pair.frame_b
             a_key = (frame_a.frame_id, cam_a_rot)
             if cached_a_key == a_key and cached_a_pose is not None and cached_a_raw_kpts is not None:
                 pose_a = cached_a_pose

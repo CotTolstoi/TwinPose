@@ -2,8 +2,9 @@
 PySide6>=6.12.0
 numpy>=2.5.3
 opencv-contrib-python>=5.1.0.95
-onnxruntime-gpu>=1.32.0
+onnxruntime-gpu[cuda,cudnn]>=1.32.0
 rtmlib>=0.0.16
+av>=14.0.0  # H.264 decoding for TwinCam phone cameras
 
 # Development / tests
 pytest>=9.1.1

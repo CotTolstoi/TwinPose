@@ -5,6 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from itertools import islice, pairwise
+
+import numpy as np
 
 from tracker_stage1.capture import SyncBuffer, SyncedPair, TimestampedFrame
 
@@ -20,19 +23,25 @@ class _CamBSinkAdapter:
 
 
 class FreshASyncBuffer:
-    """Bounded dual ring buffer pairing each fresh Cam A frame once with nearest Cam B."""
+    """Bounded dual ring buffer pairing each fresh Cam A frame once with nearest Cam B.
+
+    With exact_timestamps (true capture times on both cameras) a pair leaves as soon as no later Cam B frame can be
+    nearer, and Cam A frames that queued up while the consumer was busy are skipped in favour of the newest one.
+    """
 
     def __init__(
         self,
         maxlen_a: int = 60,
         maxlen_b: int = 120,
         max_backlog_age_s: float | None = None,
+        exact_timestamps: bool = False,
     ) -> None:
         self._buf_a: deque[TimestampedFrame] = deque(maxlen=max(4, maxlen_a))
         self._buf_b: deque[TimestampedFrame] = deque(maxlen=max(8, maxlen_b))
         self._cond = threading.Condition()
         self._last_emitted_a_id: int = -1
         self._max_backlog_age_s = max_backlog_age_s
+        self._exact_timestamps = bool(exact_timestamps)
         self.dropped_stale_a: int = 0
         self.sync_misses: int = 0
 
@@ -51,6 +60,11 @@ class FreshASyncBuffer:
         with self._cond:
             self._buf_b.append(frame)
             self._cond.notify_all()
+
+    def _half_b_period_locked(self) -> float:
+        """Half of Cam B's frame interval; the shortest recent interval is not affected by lost frames."""
+        recent = [frame.ts for frame in islice(reversed(self._buf_b), 9)]
+        return 0.5 * max(0.0, min((new - old for new, old in pairwise(recent)), default=0.0))
 
     def _find_ready_pair_locked(
         self,
@@ -74,13 +88,19 @@ class FreshASyncBuffer:
                     self._last_emitted_a_id = stale.frame_id
                     self.dropped_stale_a += 1
 
+        # The next Cam B frame is one interval away, so up to half an interval the latest one stays the nearest.
+        ready_until_ts = latest_b_ts + (self._half_b_period_locked() if self._exact_timestamps else 0.0)
         candidate_a: TimestampedFrame | None = None
         has_future_a = False
         for cand in self._buf_a:
             if cand.frame_id <= self._last_emitted_a_id:
                 continue
-            if (cand.ts + delay_s) <= latest_b_ts:
+            if (cand.ts + delay_s) <= ready_until_ts:
+                if candidate_a is not None:
+                    self.dropped_stale_a += 1
                 candidate_a = cand
+                if self._exact_timestamps:
+                    continue
                 break
             has_future_a = True
 
@@ -152,4 +172,33 @@ class FreshASyncBuffer:
                 self._cond.wait(timeout=rem)
 
 
-__all__ = ["FreshASyncBuffer", "SyncBuffer", "SyncedPair", "TimestampedFrame"]
+class KeypointTimeAligner:
+    """Moves one camera's 2D joints to the other camera's exposure time using their own 2D velocity.
+
+    Only meaningful when both timestamps are true capture times: with arrival times the "error" is mostly network jitter.
+    """
+
+    def __init__(self, min_score: float = 0.35, max_shift_s: float = 0.025, max_gap_s: float = 0.080) -> None:
+        self.min_score = float(min_score)
+        self.max_shift_s = float(max_shift_s)
+        self.max_gap_s = float(max_gap_s)
+        self._prev: tuple[float, np.ndarray, np.ndarray] | None = None
+        self._velocity: np.ndarray | None = None
+
+    def align(self, keypoints: np.ndarray, scores: np.ndarray, frame_ts: float, target_ts: float) -> np.ndarray:
+        kpts = np.asarray(keypoints, dtype=np.float64)
+        sc = np.asarray(scores, dtype=np.float64)
+        if self._prev is None or frame_ts > self._prev[0]:  # the same frame may be paired twice
+            self._velocity = None
+            if self._prev is not None and frame_ts - self._prev[0] <= self.max_gap_s:
+                prev_ts, prev_kpts, prev_sc = self._prev
+                usable = (sc >= self.min_score) & (prev_sc >= self.min_score)
+                self._velocity = np.where(usable[:, None], (kpts - prev_kpts) / (frame_ts - prev_ts), 0.0)
+            self._prev = (float(frame_ts), kpts.copy(), sc.copy())
+        if self._velocity is None:
+            return kpts
+        shift_s = min(self.max_shift_s, max(-self.max_shift_s, target_ts - frame_ts))
+        return kpts + self._velocity * shift_s
+
+
+__all__ = ["KeypointTimeAligner", "FreshASyncBuffer", "SyncBuffer", "SyncedPair", "TimestampedFrame"]
